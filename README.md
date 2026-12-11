@@ -14,6 +14,8 @@ Screenshots use sample files, processes, and speed readings.
 | **Mini Calendar** | **World Clock** |
 | ![Month grid with the selected date highlighted](docs/screenshots/calendar.png) | ![Current times in several saved cities](docs/screenshots/world-clock.png) |
 
+![A multiword query ready to open in Google Chrome](docs/screenshots/chrome-search.png)
+
 ## Install
 
 Download the Apple silicon build from [GitHub Releases](https://github.com/KasperBuilds/waypoint/releases), or build for your Mac with the macOS Command Line Tools:
@@ -27,7 +29,7 @@ The downloadable build uses an ad hoc signature and has no Apple notarization. m
 
 | To | Shortcut |
 | --- | --- |
-| Show or hide Waypoint | Command–Space, Option–Space, or the menu bar icon |
+| Show or hide Waypoint | Command–Space or the menu bar icon |
 | Select a result | Up or Down |
 | Open a result or run its default action | Return |
 | Browse a selected folder | Option–Return |
@@ -39,17 +41,21 @@ The downloadable build uses an ad hoc signature and has no Apple notarization. m
 
 ## Use Command–Space
 
-Waypoint registers Command–Space when available and keeps Option–Space as a fallback.
+Waypoint registers Command–Space when available. You can assign Option–Space to Alfred or another launcher.
 
-1. If Alfred opens, go to **Alfred Preferences → General → Alfred Hotkey** and move it to another combination, such as **Control–Option–Space**. [Alfred hotkey settings](https://www.alfredapp.com/help/general/)
+1. If Alfred opens, go to **Alfred Preferences → General → Alfred Hotkey** and move it to another combination, such as **Option–Space**. [Alfred hotkey settings](https://www.alfredapp.com/help/general/)
 2. If Spotlight opens, go to **System Settings → Keyboard → Keyboard Shortcuts → Spotlight** and change or turn off **Show Spotlight search**. Check **Input Sources** in Keyboard Shortcuts if the key still changes your input language. [Command–Space conflicts](https://www.alfredapp.com/help/troubleshooting/cmd-space/)
 3. With Waypoint running, wait a few seconds and press **Command–Space**. The first item in Waypoint’s menu bar menu shows the available shortcut.
 
 ## Finding things
 
-Type part of a name and choose **Files**, **Folders**, or **Apps** to narrow results. Multiple words must all match the name. Paste an absolute path or a path beginning with `~/` to jump directly to it. Use **Content** to find text in documents indexed by Spotlight. Waypoint searches a reusable, in-memory filename index alongside Spotlight. The index covers up to 250,000 entries, starts warming when Waypoint opens, and refreshes when reopened after a minute. Hidden entries, common build folders, and package contents are skipped by the fallback. Browse directly to reach a location outside that search.
+Type part of a name to find apps, folders, PDFs, HTML, and common documents such as Office files, CSVs, Markdown, and plain text. Choose **Files**, **Folders**, or **Apps** to narrow the results. Use **Any File** for source code, images, archives, and other file types. Browsing a folder directly shows all its regular entries. Multiple words must all match the name. Paste an absolute path or a path beginning with `~/` to jump directly to it. Use **Content** to find text in supported documents indexed by Spotlight. Waypoint searches a reusable, in-memory filename index alongside Spotlight. The index covers up to 250,000 entries, starts warming when Waypoint opens, and refreshes when reopened after a minute. Hidden entries, common build folders, and package contents are skipped by the fallback. Browse directly to reach a location outside that search.
 
-The action menu lets you bookmark items, copy paths, and copy or move files and folders. Copies and moves preserve existing items at the destination.
+Empty searches stay compact in every file scope. Chrome, Spotify, Terminal, Telegram, FaceTime, and Mail are ranked as defaults for short name prefixes such as `chr`, `spo`, `ter`, `tel`, `fac`, and `mai`. In **All** search, enter three or more words and press Return to search Google in Chrome. Exact matching local names still appear first. Waypoint clears the query after successfully opening a result.
+
+Waypoint learns from the apps you open through it. Recent and frequent launches move matching apps higher in search. If you type `s` and choose Spotify a few times, Waypoint learns to prioritize Spotify for `s`. This history stays on your Mac and ranking uses the last 28 days of launches.
+
+The action menu lets you bookmark items, copy paths, and copy or move files and folders. Drag a result to Finder or an app that accepts files. You can also drop files from Finder into Waypoint and use the same actions. Copies and moves preserve existing items at the destination.
 
 ## Clipboard, snippets, and workflows
 
@@ -83,4 +89,4 @@ The **Run** menu also supports Ookla when its official CLI is installed in `/opt
 
 Type `cam` or select **Mini Camera** from the Waypoint menu. Press Return or click **Start Camera** to show a mirrored live preview. The camera stops when you hide Waypoint or leave the preview.
 
-Type `cal` or select **Mini Calendar** from the Waypoint menu. Use the arrows or Command–Left and Command–Right to browse months. Click **Today** to jump back, and press Return to copy the selected date. The month grid uses your Mac’s calendar and weekday preferences.
+Type `cal` or select **Mini Calendar** from the Waypoint menu. Use the arrows or Command–Left and Command–Right to browse months. The six-week calendar grid keeps the window the same size as you browse. Click **Today** to jump back, and press Return to copy the selected date. The month grid uses your Mac’s calendar and weekday preferences.

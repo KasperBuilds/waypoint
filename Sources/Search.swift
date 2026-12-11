@@ -1,7 +1,44 @@
 import Foundation
 
 enum Scope: String, CaseIterable {
-    case all = "All", files = "Files", folders = "Folders", apps = "Apps", content = "Content"
+    case all = "All", files = "Files", folders = "Folders", apps = "Apps", content = "Content", anyFile = "Any File"
+
+    private static let documentExtensions: Set<String> = [
+        "pdf", "html", "htm",
+        "doc", "docx", "odt", "pages", "rtf", "txt", "md",
+        "xls", "xlsx", "ods", "numbers", "csv",
+        "ppt", "pptx", "odp", "key", "epub"
+    ]
+
+    private static let documentsPredicate = documentExtensions.sorted()
+        .map { "kMDItemFSName == '*.\($0)'c" }.joined(separator: " || ")
+    private static let folderPredicate = "kMDItemContentType == 'public.folder'"
+    private static let appPredicate = "kMDItemContentType == 'com.apple.application-bundle'"
+
+    var spotlightPredicate: String? {
+        switch self {
+        case .all: "(\(Self.folderPredicate) || \(Self.appPredicate) || \(Self.documentsPredicate))"
+        case .files, .content: "(\(Self.documentsPredicate))"
+        case .folders: Self.folderPredicate
+        case .apps: Self.appPredicate
+        case .anyFile: nil
+        }
+    }
+
+    func includes(_ hit: Hit) -> Bool {
+        switch self {
+        case .all:
+            return hit.folder || hit.app || Self.documentExtensions.contains(hit.url.pathExtension.lowercased())
+        case .files, .content:
+            return !hit.folder && !hit.app && Self.documentExtensions.contains(hit.url.pathExtension.lowercased())
+        case .folders:
+            return hit.folder
+        case .apps:
+            return hit.app
+        case .anyFile:
+            return !hit.folder && !hit.app
+        }
+    }
 }
 
 struct Hit: Identifiable {
@@ -14,7 +51,7 @@ struct Hit: Identifiable {
 }
 
 enum Search {
-    static func local(_ text: String, scope: Scope, directory: URL?, index: FilenameIndex = .shared) async -> [Hit] {
+    static func local(_ text: String, scope: Scope, directory: URL?, index: FilenameIndex = .shared, appBoosts: [String: Int] = [:]) async -> [Hit] {
         guard scope != .content, directory != nil || !text.isEmpty else { return [] }
         let cached = directory == nil ? await index.snapshot() : []
         return await onWorker {
@@ -26,11 +63,11 @@ enum Search {
             } else {
                 entries = cached
             }
-            return ranked(entries, text: text, scope: scope, checkExists: directory == nil)
+            return ranked(entries, text: text, scope: directory == nil ? scope : nil, checkExists: directory == nil, appBoosts: appBoosts)
         }
     }
 
-    static func spotlight(_ text: String, scope: Scope) async -> [Hit] {
+    static func spotlight(_ text: String, scope: Scope, appBoosts: [String: Int] = [:]) async -> [Hit] {
         guard !text.isEmpty else { return [] }
         return await onWorker {
             let field = scope == .content ? "kMDItemTextContent" : "kMDItemFSName"
@@ -41,8 +78,7 @@ enum Search {
                     .replacingOccurrences(of: "?", with: "\\?")
                 return "\(field) == '*\(escaped)*'cd"
             }
-            if scope == .folders { filters.append("kMDItemContentType == 'public.folder'") }
-            if scope == .apps { filters.append("kMDItemContentType == 'com.apple.application-bundle'") }
+            if let predicate = scope.spotlightPredicate { filters.append(predicate) }
 
             let pipe = Pipe()
             let process = Process()
@@ -64,13 +100,13 @@ enum Search {
                 guard !Task.isCancelled, let path = String(bytes: part, encoding: .utf8) else { return nil }
                 return indexed(URL(fileURLWithPath: path))
             }
-            return ranked(entries, text: text, scope: scope, checkExists: false)
+            return ranked(entries, text: text, scope: scope, checkExists: false, appBoosts: appBoosts)
         }
     }
 
-    static func merge(_ first: [Hit], _ second: [Hit], text: String) -> [Hit] {
+    static func merge(_ first: [Hit], _ second: [Hit], text: String, appBoosts: [String: Int] = [:]) -> [Hit] {
         let input = (first + second).map(IndexedName.init)
-        return ranked(input, text: text, scope: .all, checkExists: false, alreadyMatched: true)
+        return ranked(input, text: text, scope: nil, checkExists: false, appBoosts: appBoosts, alreadyMatched: true)
     }
 
     private static func indexed(_ url: URL) -> IndexedName? {
@@ -79,7 +115,7 @@ enum Search {
         return IndexedName(Hit(url: url, folder: directory.boolValue && url.pathExtension.lowercased() != "app"))
     }
 
-    private static func ranked(_ entries: [IndexedName], text: String, scope: Scope, checkExists: Bool, alreadyMatched: Bool = false) -> [Hit] {
+    private static func ranked(_ entries: [IndexedName], text: String, scope: Scope?, checkExists: Bool, appBoosts: [String: Int], alreadyMatched: Bool = false) -> [Hit] {
         let folded = IndexedName.fold(text)
         let words = folded.split(whereSeparator: \.isWhitespace).map(String.init)
         var matches: [(IndexedName, Int)] = []
@@ -87,10 +123,10 @@ enum Search {
             if Task.isCancelled { return [] }
             guard alreadyMatched || scope == .content || words.allSatisfy({ entry.folded.contains($0) }) else { continue }
             let hit = entry.hit
-            if (scope == .folders && !hit.folder) || (scope == .files && (hit.folder || hit.app))
-                || (scope == .apps && !hit.app) || (scope == .content && hit.folder) { continue }
+            if let scope, !scope.includes(hit) { continue }
             let score = (entry.stem == folded ? 100 : 0) + (entry.folded.hasPrefix(folded) ? 40 : 0)
-            matches.append((entry, score))
+            let boost = appBoosts.isEmpty ? 0 : appBoosts[hit.id, default: 0]
+            matches.append((entry, score + boost))
         }
         matches.sort {
             if $0.1 != $1.1 { return $0.1 > $1.1 }

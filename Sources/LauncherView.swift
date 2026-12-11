@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 
 enum Mode: String, CaseIterable {
     case search = "Search", saved = "Saved", clipboard = "Clipboard", snippets = "Snippets", workflows = "Workflows"
@@ -23,6 +24,7 @@ struct Row: Identifiable {
     let icon: String
     var hit: Hit?
     var process: RunningProcess?
+    var applicationIcon: NSImage?
     var action: () -> Void
 }
 
@@ -31,6 +33,8 @@ struct LauncherView: View {
     @AppStorage("worldClockZones") private var clockData = Data()
     @State private var editingClock = false
     @State private var clockTick = Date()
+    @AppStorage("appLaunchHistory") private var launchHistoryData = Data()
+    @State private var rankingVersion = 0
     @AppStorage("savedPaths") private var savedData = Data()
     @AppStorage("snippets") private var snippetData = Data()
     @AppStorage("workflows") private var workflowData = Data()
@@ -49,6 +53,7 @@ struct LauncherView: View {
     @State private var query = ""
     @State private var directory: URL?
     @State private var hits: [Hit] = []
+    @State private var droppedHits: [Hit] = []
     @State private var index = 0
     @State private var searching = false
     @State private var status = ""
@@ -63,7 +68,10 @@ struct LauncherView: View {
     private var snippets: [Snippet] { LocalLibrary.decode([Snippet].self, from: snippetData, fallback: []) }
     private var workflows: [Workflow] { LocalLibrary.decode([Workflow].self, from: workflowData, fallback: []) }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var taskKey: [String] { [mode.rawValue, scope.rawValue, term, directory?.path ?? ""] }
+    private var taskKey: [String] { [mode.rawValue, scope.rawValue, term, directory?.path ?? "", String(rankingVersion)] }
+    private var launchHistory: AppLaunchHistory {
+        LocalLibrary.decode(AppLaunchHistory.self, from: launchHistoryData, fallback: AppLaunchHistory())
+    }
 
     private var clockZones: Binding<[String]> {
         Binding(get: { LocalLibrary.decode([String].self, from: clockData, fallback: WorldClock.defaults) },
@@ -88,6 +96,21 @@ struct LauncherView: View {
         mode == .search && directory == nil && term.lowercased() == "speedtest"
     }
 
+    private var hasSpeedReadings: Bool { speed.progress != nil || speed.result != nil }
+
+    private var speedStart: some View {
+        VStack(spacing: 8) {
+            if let error = speed.error {
+                Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            }
+            Button("Run Speed Test") { startSpeedTest(.apple) }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
     private var speedMeters: some View {
         let live = speed.progress != nil
         let download = speed.result?.download ?? (live ? speed.downloadSamples.last : nil)
@@ -108,22 +131,26 @@ struct LauncherView: View {
                 Text(download == nil && upload == nil ? "Waiting for live readings…" : "Live network traffic")
                     .font(.caption).foregroundStyle(.secondary)
             } else if let result = speed.result {
-                HStack(spacing: 18) {
-                    ForEach(result.metrics.filter { ["Idle latency", "Jitter", "Packet loss", "Responsiveness under load"].contains($0.label) },
-                            id: \.label) { metric in
-                        Text("\(metric.label)  \(metric.value)").lineLimit(1)
+                let metrics = result.metrics.filter {
+                    ["Idle latency", "Jitter", "Packet loss", "Responsiveness under load"].contains($0.label)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        ForEach(metrics, id: \.label) { metric in
+                            Text("\(metric.label)  \(metric.value)").fixedSize()
+                        }
+                    }
+                    VStack(spacing: 4) {
+                        ForEach(metrics, id: \.label) { metric in
+                            Text("\(metric.label)  \(metric.value)")
+                        }
                     }
                 }.font(.caption).foregroundStyle(.secondary)
-            } else if let error = speed.error {
-                Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            } else {
-                Button("Run Speed Test") { startSpeedTest(.apple) }
-                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.bottom, 12)
     }
 
     private var speedRows: [Row] {
@@ -229,16 +256,15 @@ struct LauncherView: View {
     private var rows: [Row] {
         switch mode {
         case .search:
+            if term.isEmpty, directory == nil, !droppedHits.isEmpty { return droppedHits.map(fileRow) }
             if showsSpeedTest { return speedRows }
             if processFilter != nil { return processResults.map(processRow) }
             if showsClock || !clockInputs.isEmpty { return clockRows }
             if directory == nil && term.isEmpty {
                 guard scope == .all || scope == .folders else { return [] }
-                let home = FileManager.default.homeDirectoryForCurrentUser
-                let locations = [home] + ["Documents", "Downloads"].map { home.appendingPathComponent($0) } + [URL(fileURLWithPath: "/")]
-                return locations.map { url in
-                    Row(id: url.path, title: url == home ? "Home" : url.path == "/" ? "Macintosh HD" : url.lastPathComponent,
-                        subtitle: url.path, icon: "folder.fill", hit: Hit(url: url, folder: true)) { browse(url) }
+                return quickLocations.map { label, url in
+                    Row(id: url.path, title: label, subtitle: url.path,
+                        icon: "folder.fill", hit: Hit(url: url, folder: true)) { browse(url) }
                 }
             }
             if directory == nil, term.hasPrefix("/") || term.hasPrefix("~") {
@@ -248,7 +274,28 @@ struct LauncherView: View {
                     return [fileRow(Hit(url: url, folder: folder.boolValue && url.pathExtension != "app"))]
                 }
             }
-            return hits.map(fileRow)
+            let available = hits.isEmpty ? PreferredApps.matches(term, scope: scope, directory: directory) : hits
+            let localRows = available.map(fileRow)
+            guard directory == nil, scope == .all, let url = ChromeSearch.url(for: term) else { return localRows }
+            let web = Row(id: "chrome-web-search", title: "Search Google in Chrome", subtitle: term,
+                          icon: "globe", applicationIcon: ChromeSearch.applicationIcon) {
+                Task {
+                    do {
+                        try await ChromeSearch.open(url)
+                        finishOpen()
+                    } catch { status = error.localizedDescription }
+                }
+            }
+            let query = IndexedName.fold(term)
+            var exact: [Row] = []
+            var partial: [Row] = []
+            for (hit, row) in zip(available, localRows) {
+                let name = IndexedName.fold(hit.name)
+                let stem = IndexedName.fold(hit.url.deletingPathExtension().lastPathComponent)
+                if name == query || stem == query { exact.append(row) }
+                else { partial.append(row) }
+            }
+            return exact + [web] + partial
         case .saved:
             return saved.filter(matches).map { path in
                 var folder: ObjCBool = false
@@ -277,37 +324,88 @@ struct LauncherView: View {
         }
     }
 
+    private var compact: Bool {
+        mode == .search && directory == nil && term.isEmpty && droppedHits.isEmpty && status.isEmpty
+    }
+
+    private var sizesToUtility: Bool { utility != nil || (showsSpeedTest && !speedDetails) }
+
+    private static let resultHeight: CGFloat = 48
+    private static let resultSpacing: CGFloat = 4
+
+    private var panelWidth: CGFloat {
+        switch utility {
+        case .camera: return 464
+        case .calendar: return 480
+        case nil: return showsSpeedTest ? (hasSpeedReadings ? 560 : 390) : LauncherPanel.searchSize.width
+        }
+    }
+
+    private var panelHeight: CGFloat {
+        let headerHeight = LauncherPanel.searchSize.height
+        if compact { return headerHeight }
+        if processFilter != nil { return 440 }
+        let contextHeight: CGFloat = directory != nil || mode == .clipboard || mode == .snippets
+            || mode == .workflows || showsSpeedTest || showsClock || !clockInputs.isEmpty ? 40 : 0
+        let statusHeight: CGFloat = status.isEmpty ? 0 : 35
+        let resultsHeight = max(105, CGFloat(rows.count) * (Self.resultHeight + Self.resultSpacing) + 8)
+        return min(440, headerHeight + 1 + contextHeight + resultsHeight + statusHeight)
+    }
+
+    private var quickLocations: [(label: String, url: URL)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [("Home", home), ("Documents", home.appendingPathComponent("Documents")),
+                ("Downloads", home.appendingPathComponent("Downloads")), ("Macintosh HD", URL(fileURLWithPath: "/"))]
+    }
+
     private var selected: Row? { rows.indices.contains(index) ? rows[index] : nil }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
-            options
-            if utility == .camera {
-                MiniCameraView(camera: miniCamera)
-            } else if utility == .calendar {
-                MiniCalendarView(selected: $calendarDate, calendar: .autoupdatingCurrent, copy: copy)
-            } else if showsSpeedTest && !speedDetails {
-                speedMeters
-            } else {
-                results
-            }
-            if !status.isEmpty {
-                Text(status)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+            if !compact {
+                Divider()
+                options
+                if utility == .camera {
+                    MiniCameraView(camera: miniCamera)
+                } else if utility == .calendar {
+                    MiniCalendarView(selected: $calendarDate, calendar: .autoupdatingCurrent, copy: copy)
+                } else if showsSpeedTest && !speedDetails {
+                    if hasSpeedReadings {
+                        speedMeters
+                    } else {
+                        speedStart
+                    }
+                } else {
+                    results
+                }
+                if !status.isEmpty {
+                    Text(status)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
             }
         }
-        .frame(width: 610, height: 360)
+        .frame(width: panelWidth, height: sizesToUtility ? nil : panelHeight)
+        .fixedSize(horizontal: false, vertical: sizesToUtility)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            DispatchQueue.main.async { launcher.resizePanel(to: size) }
+        }
+        .onReceive(launcher.$droppedURLs) { urls in
+            if !urls.isEmpty { receiveFiles(urls) }
+        }
         .background {
             RoundedRectangle(cornerRadius: 14)
                 .fill(.regularMaterial)
-                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.10)) }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(launcher.fileDropTargeted ? accent : .primary.opacity(0.10),
+                                      lineWidth: launcher.fileDropTargeted ? 2 : 1)
+                }
         }
         .task(id: taskKey) { await refresh() }
         .onReceive(launcher.$utilityRequest.compactMap { $0 }) { showUtility($0) }
@@ -322,6 +420,7 @@ struct LauncherView: View {
         .task(id: launcher.panelVisible && processFilter != nil) { await refreshProcesses() }
         .onChange(of: query) { _, _ in
             index = 0; status = ""; hits = []; actions = false
+            if !term.isEmpty { droppedHits = [] }
             if showsClock || !clockInputs.isEmpty { clockTick = .now }
         }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now in
@@ -373,12 +472,12 @@ struct LauncherView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: mode.icon)
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             TextField(placeholder, text: $query)
                 .textFieldStyle(.plain)
-                .font(.system(size: 21))
+                .font(.system(size: 24))
                 .focused($searchFocused)
                 .accessibilityLabel(placeholder)
             if searching {
@@ -403,6 +502,11 @@ struct LauncherView: View {
                         Label(item.rawValue, systemImage: mode == item ? "checkmark" : item.icon)
                     }
                 }
+                Menu("Browse Folder", systemImage: "folder") {
+                    ForEach(quickLocations, id: \.url) { location in
+                        Button(location.label) { browse(location.url) }
+                    }
+                }
                 Divider()
                 Button("Kill Process", systemImage: "waveform.path") {
                     resetSearch()
@@ -422,7 +526,7 @@ struct LauncherView: View {
             .fixedSize()
             .accessibilityLabel("Switch mode")
             .help("Switch mode")
-        }.padding(.horizontal, 16).padding(.vertical, 13)
+        }.font(.system(size: 14)).padding(.horizontal, 19).frame(height: LauncherPanel.searchSize.height)
     }
 
     private var placeholder: String {
@@ -520,7 +624,7 @@ struct LauncherView: View {
     private func contextBar<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 9, content: content)
             .buttonStyle(.borderless)
-            .font(.system(size: 12))
+            .font(.system(size: 14))
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
     }
@@ -531,36 +635,22 @@ struct LauncherView: View {
             ScrollView {
                 if displayedRows.isEmpty {
                     Text(emptyMessage)
-                        .font(.system(size: 13))
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 42)
                 } else {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: Self.resultSpacing) {
                         ForEach(Array(displayedRows.enumerated()), id: \.element.id) { position, row in
                             HStack(spacing: 10) {
-                                Button {
-                                    index = position
-                                    row.action()
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: row.icon).foregroundStyle(position == index ? accent : .secondary)
-                                            .frame(width: 27, height: 27)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(row.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                                            Text(row.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                        Spacer()
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain)
+                                resultButton(row, position: position)
                                 if position == index {
                                     Button { actions.toggle() } label: {
-                                        Image(systemName: "ellipsis.circle").font(.system(size: 16)).frame(width: 28, height: 30)
+                                        Image(systemName: "ellipsis.circle").font(.system(size: 21)).frame(width: 38, height: 40)
                                     }.buttonStyle(.plain).accessibilityLabel("Actions")
                                         .popover(isPresented: $actions, arrowEdge: .trailing) { actionList(row) }
                                 }
-                            }.padding(.horizontal, 9).frame(height: 40)
+                            }.padding(.horizontal, 12).frame(height: Self.resultHeight)
                                 .background(position == index ? accent.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                                 .id(row.id)
                         }
@@ -570,6 +660,65 @@ struct LauncherView: View {
                 .onChange(of: displayedRows.first?.id) { _, id in
                     if processFilter == nil || index == 0, let id { reader.scrollTo(id, anchor: .top) }
                 }
+        }
+    }
+
+    @ViewBuilder private func resultButton(_ row: Row, position: Int) -> some View {
+        let button = Button {
+            index = position
+            row.action()
+        } label: {
+            HStack(spacing: 12) {
+                resultIcon(row, selected: position == index).frame(width: 33, height: 33)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.title).font(.system(size: 15, weight: .medium)).lineLimit(1)
+                    Text(row.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        if let hit = row.hit {
+            button.overlay {
+                FileDragSurface(url: hit.url) {
+                    index = position
+                    row.action()
+                }
+                .accessibilityHidden(true)
+            }
+        } else {
+            button
+        }
+    }
+
+    private func receiveFiles(_ urls: [URL]) {
+        var seen = Set<String>()
+        let received: [Hit] = urls.compactMap { url in
+            var directory: ObjCBool = false
+            guard url.isFileURL, seen.insert(url.path).inserted,
+                  FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return nil }
+            return Hit(url: url, folder: directory.boolValue && url.pathExtension.lowercased() != "app")
+        }
+        guard !received.isEmpty else {
+            status = "Couldn’t open the dropped files"
+            return
+        }
+        resetSearch()
+        droppedHits = received
+    }
+
+    @ViewBuilder private func resultIcon(_ row: Row, selected: Bool) -> some View {
+        let nativeIcon = row.applicationIcon ?? row.hit.map { hit in
+            hit.app ? NSWorkspace.shared.icon(forFile: hit.id)
+                : NSWorkspace.shared.icon(for: hit.folder ? .folder : UTType(filenameExtension: hit.url.pathExtension) ?? .data)
+        }
+        if let nativeIcon {
+            Image(nsImage: nativeIcon).resizable().scaledToFit().frame(width: 29, height: 29)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: row.icon).font(.system(size: 19))
+                .foregroundStyle(selected ? accent : .secondary)
+                .accessibilityHidden(true)
         }
     }
 
@@ -610,6 +759,8 @@ struct LauncherView: View {
                 } else {
                     Button("Run Speed Test") { startSpeedTest(.apple) }
                 }
+            } else if row.id == "chrome-web-search" {
+                Button("Search Google in Chrome") { actions = false; row.action() }
             } else if let hit = row.hit {
                 Button("Open") { actions = false; open(hit.url) }
                 if hit.folder { Button("Browse folder") { actions = false; browse(hit.url) } }
@@ -691,21 +842,28 @@ struct LauncherView: View {
         let text = term
         let currentScope = directory == nil ? scope : .all
         let currentDirectory = directory
+        let usesAppRanking = currentDirectory == nil && (currentScope == .all || currentScope == .apps)
+        let preferred = PreferredApps.matches(text, scope: currentScope, directory: currentDirectory)
+        let historyBoosts = usesAppRanking ? launchHistory.boosts(for: text) : [:]
+        let appBoosts = PreferredApps.boosts(historyBoosts, for: preferred)
+        if !preferred.isEmpty {
+            hits = Search.merge(hits, preferred, text: text, appBoosts: appBoosts)
+        }
         searching = true
         await withTaskGroup(of: [Hit].self) { group in
             if currentScope != .content {
-                group.addTask { await Search.local(text, scope: currentScope, directory: currentDirectory) }
+                group.addTask { await Search.local(text, scope: currentScope, directory: currentDirectory, appBoosts: appBoosts) }
             }
             if currentDirectory == nil {
                 group.addTask {
                     do { try await Task.sleep(for: .milliseconds(95)) } catch { return [] }
-                    return await Search.spotlight(text, scope: currentScope)
+                    return await Search.spotlight(text, scope: currentScope, appBoosts: appBoosts)
                 }
             }
             for await found in group {
                 guard !Task.isCancelled else { return }
                 let selectedID = index > 0 ? selected?.id : nil
-                hits = Search.merge(hits, found, text: text)
+                hits = Search.merge(hits, found + preferred, text: text, appBoosts: appBoosts)
                 index = selectedID.flatMap { id in hits.firstIndex { $0.id == id } } ?? 0
             }
         }
@@ -714,6 +872,7 @@ struct LauncherView: View {
 
     private func browse(_ url: URL) {
         switchMode(.search)
+        droppedHits = []
         directory = url.standardizedFileURL
         query = ""
         hits = []
@@ -723,6 +882,7 @@ struct LauncherView: View {
 
     private func resetSearch() {
         switchMode(.search)
+        droppedHits = []
         directory = nil
         scope = .all
         query = ""
@@ -736,6 +896,7 @@ struct LauncherView: View {
     private func switchMode(_ value: Mode) {
         guard value != mode else { return }
         mode = value
+        droppedHits = []
         query = ""
         directory = nil
         hits = []
@@ -746,7 +907,31 @@ struct LauncherView: View {
     }
 
     private func open(_ url: URL) {
-        if NSWorkspace.shared.open(url) { launcher.hide() } else { status = "Couldn’t open this item" }
+        guard NSWorkspace.shared.open(url) else {
+            status = "Couldn’t open this item"
+            return
+        }
+        if url.isFileURL, url.pathExtension.lowercased() == "app" {
+            var history = launchHistory
+            let searchQuery = mode == .search && directory == nil && (scope == .all || scope == .apps) ? term : nil
+            history.record(url, query: searchQuery)
+            if let data = try? JSONEncoder().encode(history) {
+                launchHistoryData = data
+                rankingVersion += 1
+                index = 0
+            }
+        }
+        finishOpen()
+    }
+
+    private func finishOpen() {
+        query = ""
+        hits = []
+        droppedHits = []
+        index = 0
+        actions = false
+        status = ""
+        launcher.hide()
     }
 
     private func reveal(_ hit: Hit) {
@@ -815,13 +1000,13 @@ struct LauncherView: View {
         case 53:
             if actions { actions = false }
             else if showsSpeedTest && speed.progress != nil { speed.cancel() }
-            else if directory != nil || processFilter != nil || showsSpeedTest || utility != nil { resetSearch() }
+            else if directory != nil || processFilter != nil || showsSpeedTest || utility != nil || !droppedHits.isEmpty { resetSearch() }
             else { launcher.hide() }
         case 123 where command && utility == .calendar, 124 where command && utility == .calendar:
             let offset = event.keyCode == 123 ? -1 : 1
             if let date = Calendar.autoupdatingCurrent.date(byAdding: .month, value: offset, to: calendarDate) { calendarDate = date }
         case 125, 126:
-            guard utility == nil, !showsSpeedTest || speedDetails, !rows.isEmpty else { return false }
+            guard !compact, utility == nil, !showsSpeedTest || speedDetails, !rows.isEmpty else { return false }
             let direction = event.keyCode == 125 ? 1 : -1
             index = min(max(0, index + direction), rows.count - 1)
         case 36, 76:
@@ -839,7 +1024,7 @@ struct LauncherView: View {
                 else if speed.progress == nil { startSpeedTest(.apple) }
                 return true
             }
-            guard let selected else { return false }
+            guard !compact, let selected else { return false }
             if command, let hit = selected.hit { reveal(hit) }
             else if event.modifierFlags.contains(.option), let process = selected.process { confirmStop(process, force: true) }
             else if event.modifierFlags.contains(.option), let hit = selected.hit, hit.folder { browse(hit.url) }
@@ -847,7 +1032,7 @@ struct LauncherView: View {
         default:
             guard command else { return false }
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case "k" where utility == nil && (!showsSpeedTest || speedDetails) && selected != nil: actions.toggle()
+            case "k" where !compact && utility == nil && (!showsSpeedTest || speedDetails) && selected != nil: actions.toggle()
             case "l" where showsSpeedTest && speed.result != nil: toggleSpeedDetails()
             case "r" where showsSpeedTest: startSpeedTest(speed.result?.provider ?? .apple)
             case "y": if let hit = selected?.hit { launcher.preview(hit.url) } else { return false }

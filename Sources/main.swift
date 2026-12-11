@@ -11,14 +11,18 @@ enum LauncherUtility: String {
 }
 
 final class LauncherPanel: NSPanel {
+    static let searchSize = CGSize(width: 650, height: 72)
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
 
 final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPreviewPanelDataSource {
-    let panel = LauncherPanel(contentRect: NSRect(x: 0, y: 0, width: 610, height: 360),
+    let panel = LauncherPanel(contentRect: NSRect(origin: .zero, size: LauncherPanel.searchSize),
                               styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
     @Published var focusRequest = UUID()
+    @Published var fileDropTargeted = false
+    @Published private(set) var droppedURLs: [URL] = []
     @Published private(set) var panelVisible = false
     @Published var clockSettingsRequest = UUID()
     @Published private(set) var utilityRequest: LauncherUtility?
@@ -27,7 +31,6 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
     private var clipboardChange = NSPasteboard.general.changeCount
     private var statusItem: NSStatusItem?
     private var commandHotkey: EventHotKeyRef?
-    private var optionHotkey: EventHotKeyRef?
     private var hotkeyTimer: Timer?
     private weak var showMenuItem: NSMenuItem?
     private var handler: EventHandlerRef?
@@ -40,7 +43,14 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
-        panel.contentView = NSHostingView(rootView: LauncherView(launcher: self))
+        let host = FileDropHostingView(rootView: LauncherView(launcher: self))
+        host.registerForDraggedTypes([.fileURL])
+        host.dropTargetChanged = { [weak self] in self?.fileDropTargeted = $0 }
+        host.filesReceived = { [weak self] in self?.droppedURLs = $0 }
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: panel.frame.size)
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "location.magnifyingglass", accessibilityDescription: "Waypoint")
             ?? NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Waypoint")
@@ -67,8 +77,10 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if result == noErr {
             registerAvailableHotkeys()
-            hotkeyTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                self?.registerAvailableHotkeys()
+            if commandHotkey == nil {
+                hotkeyTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                    self?.registerAvailableHotkeys()
+                }
             }
         }
 
@@ -87,17 +99,15 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
         clipboardTimer?.invalidate()
         hotkeyTimer?.invalidate()
         if let commandHotkey { UnregisterEventHotKey(commandHotkey) }
-        if let optionHotkey { UnregisterEventHotKey(optionHotkey) }
         if let handler { RemoveEventHandler(handler) }
     }
 
     private func registerAvailableHotkeys() {
         if commandHotkey == nil { commandHotkey = registerSpace(modifier: UInt32(cmdKey), id: 1) }
-        if optionHotkey == nil { optionHotkey = registerSpace(modifier: UInt32(optionKey), id: 2) }
         if commandHotkey != nil {
             showMenuItem?.title = "Show Waypoint (⌘ Space)"
-        } else if optionHotkey != nil {
-            showMenuItem?.title = "Show Waypoint (⌥ Space)"
+            hotkeyTimer?.invalidate()
+            hotkeyTimer = nil
         }
     }
 
@@ -130,13 +140,23 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
     func showPanel() {
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let frame = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height * 0.32))
+            let top = min(frame.maxY - 30, frame.midY + 245)
+            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: top - panel.frame.height))
         }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panelVisible = true
         focusRequest = UUID()
         Task { await FilenameIndex.shared.refresh() }
+    }
+
+    func resizePanel(to size: CGSize) {
+        let frame = panel.frame
+        let width = ceil(size.width)
+        let height = ceil(size.height)
+        guard width > 0, height > 0, frame.width != width || frame.height != height else { return }
+        panel.setFrame(NSRect(x: frame.midX - width / 2, y: frame.maxY - height, width: width, height: height),
+                       display: true)
     }
 
     func hide() {

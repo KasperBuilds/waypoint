@@ -11,15 +11,15 @@ struct SpeedMeter: View {
     var body: some View {
         VStack(spacing: 5) {
             Label(title, systemImage: icon)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
             ZStack(alignment: .bottom) {
                 DialArc(fraction: value.map { Self.position($0, maximum: maximum) } ?? 0)
                     .foregroundStyle(color)
-                    .frame(width: 188, height: 126)
+                    .frame(width: 208, height: 138)
                     .accessibilityHidden(true)
                 VStack(spacing: 1) {
                     Text(value.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? "—")
-                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 38, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .contentTransition(.numericText())
                         .lineLimit(1)
@@ -32,11 +32,11 @@ struct SpeedMeter: View {
                 Spacer()
                 Text(maximum.formatted())
             }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                .frame(width: 167)
+                .frame(width: 185)
             if samples.count > 1 {
                 Sparkline(values: samples)
                     .stroke(color.opacity(0.8), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    .frame(width: 167, height: 20)
+                    .frame(width: 185, height: 20)
                     .accessibilityHidden(true)
             }
         }

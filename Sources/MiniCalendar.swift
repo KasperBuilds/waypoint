@@ -6,16 +6,14 @@ struct MonthGrid {
     let weekdays: [String]
 
     init?(containing date: Date, calendar: Calendar) {
-        guard let interval = calendar.dateInterval(of: .month, for: date),
-              let days = calendar.range(of: .day, in: .month, for: interval.start) else { return nil }
+        guard let interval = calendar.dateInterval(of: .month, for: date) else { return nil }
         month = interval.start
         let offset = (calendar.component(.weekday, from: month) - calendar.firstWeekday + 7) % 7
         guard let first = calendar.date(byAdding: .day, value: -offset, to: month) else { return nil }
         let symbols = calendar.shortStandaloneWeekdaySymbols
         let firstIndex = calendar.firstWeekday - 1
         weekdays = Array(symbols[firstIndex...] + symbols[..<firstIndex])
-        let cells = ((offset + days.count + 6) / 7) * 7
-        dates = (0..<cells).compactMap { calendar.date(byAdding: .day, value: $0, to: first) }
+        dates = (0..<42).compactMap { calendar.date(byAdding: .day, value: $0, to: first) }
     }
 }
 
@@ -31,18 +29,18 @@ struct MiniCalendarView: View {
             VStack(spacing: 8) {
                 HStack {
                     Text(grid.month.formatted(.dateTime.month(.wide).year()))
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button("Today") { selected = .now }.foregroundStyle(Color.accentColor)
-                    Button { moveMonth(-1) } label: { Image(systemName: "chevron.left").frame(width: 26, height: 24) }
-                        .help("Previous month").accessibilityLabel("Previous month")
-                    Button { moveMonth(1) } label: { Image(systemName: "chevron.right").frame(width: 26, height: 24) }
-                        .help("Next month").accessibilityLabel("Next month")
+                    HStack(spacing: 0) {
+                        monthArrow(-1, symbol: "chevron.left", label: "Previous month")
+                        monthArrow(1, symbol: "chevron.right", label: "Next month")
+                    }
                 }.buttonStyle(.plain)
                 LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(Array(grid.weekdays.enumerated()), id: \.offset) { _, weekday in
-                        Text(weekday).font(.caption).foregroundStyle(.secondary).frame(height: 17)
+                        Text(weekday).font(.system(size: 13)).foregroundStyle(.secondary).frame(height: 17)
                     }
                     ForEach(grid.dates, id: \.self) { date in
                         dateCell(date, month: grid.month)
@@ -56,12 +54,12 @@ struct MiniCalendarView: View {
                     Button("Copy Date") { copy(selected.formatted(date: .complete, time: .omitted)) }
                         .buttonStyle(.plain)
                         .foregroundStyle(Color.accentColor)
-                }.font(.caption)
+                }.font(.system(size: 13))
             }
-            .frame(maxWidth: 402)
+            .frame(maxWidth: 438)
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -71,9 +69,9 @@ struct MiniCalendarView: View {
         let currentMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
         return Button { selected = date } label: {
             Text(calendar.component(.day, from: date).formatted())
-                .font(.system(size: 13, weight: chosen || today ? .semibold : .regular))
+                .font(.system(size: 15, weight: chosen || today ? .semibold : .regular))
                 .monospacedDigit()
-                .frame(maxWidth: .infinity, minHeight: 25)
+                .frame(maxWidth: .infinity, minHeight: 29)
                 .foregroundStyle(chosen ? Color.white : today ? .accentColor : currentMonth ? .primary : .secondary)
                 .background {
                     RoundedRectangle(cornerRadius: 5)
@@ -84,6 +82,16 @@ struct MiniCalendarView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(date.formatted(date: .complete, time: .omitted))
         .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    private func monthArrow(_ offset: Int, symbol: String, label: String) -> some View {
+        Button { moveMonth(offset) } label: {
+            Image(systemName: symbol)
+                .frame(width: 48, height: 40)
+                .contentShape(Rectangle())
+        }
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     private func moveMonth(_ offset: Int) {

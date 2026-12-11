@@ -69,7 +69,7 @@ struct MiniCameraView: View {
             switch camera.state {
             case .live:
                 CameraPreview(session: camera.session)
-                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .frame(height: 248)
                     .clipShape(RoundedRectangle(cornerRadius: 9))
                     .accessibilityLabel("Live camera preview")
             case .starting:
@@ -89,14 +89,14 @@ struct MiniCameraView: View {
                 }
             case .idle:
                 VStack(spacing: 11) {
-                    Image(systemName: "video").font(.system(size: 26)).foregroundStyle(.secondary)
+                    Image(systemName: "video").font(.system(size: 30)).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     Button("Start Camera") { camera.start() }.buttonStyle(.borderedProminent)
                 }
             }
         }
         .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 }
 
