@@ -26,7 +26,10 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
     private var clipboardTimer: Timer?
     private var clipboardChange = NSPasteboard.general.changeCount
     private var statusItem: NSStatusItem?
-    private var hotkey: EventHotKeyRef?
+    private var commandHotkey: EventHotKeyRef?
+    private var optionHotkey: EventHotKeyRef?
+    private var hotkeyTimer: Timer?
+    private weak var showMenuItem: NSMenuItem?
     private var handler: EventHandlerRef?
     private var previewURL: URL?
 
@@ -44,6 +47,7 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
         let menu = NSMenu()
         let show = menu.addItem(withTitle: "Show Waypoint", action: #selector(toggle), keyEquivalent: "")
         show.target = self
+        showMenuItem = show
         let clock = menu.addItem(withTitle: "Time Zone Settings…", action: #selector(openClockSettings), keyEquivalent: "")
         clock.target = self
         let calendar = menu.addItem(withTitle: LauncherUtility.calendar.title, action: #selector(openMiniCalendar), keyEquivalent: "")
@@ -62,8 +66,10 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if result == noErr {
-            _ = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), EventHotKeyID(signature: 0x57415950, id: 1),
-                                                   GetApplicationEventTarget(), 0, &hotkey)
+            registerAvailableHotkeys()
+            hotkeyTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                self?.registerAvailableHotkeys()
+            }
         }
 
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
@@ -79,8 +85,27 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
-        if let hotkey { UnregisterEventHotKey(hotkey) }
+        hotkeyTimer?.invalidate()
+        if let commandHotkey { UnregisterEventHotKey(commandHotkey) }
+        if let optionHotkey { UnregisterEventHotKey(optionHotkey) }
         if let handler { RemoveEventHandler(handler) }
+    }
+
+    private func registerAvailableHotkeys() {
+        if commandHotkey == nil { commandHotkey = registerSpace(modifier: UInt32(cmdKey), id: 1) }
+        if optionHotkey == nil { optionHotkey = registerSpace(modifier: UInt32(optionKey), id: 2) }
+        if commandHotkey != nil {
+            showMenuItem?.title = "Show Waypoint (⌘ Space)"
+        } else if optionHotkey != nil {
+            showMenuItem?.title = "Show Waypoint (⌥ Space)"
+        }
+    }
+
+    private func registerSpace(modifier: UInt32, id: UInt32) -> EventHotKeyRef? {
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(kVK_Space), modifier, EventHotKeyID(signature: 0x57415950, id: id),
+                                         GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &reference)
+        return status == noErr ? reference : nil
     }
 
     @objc private func openMiniCalendar() {

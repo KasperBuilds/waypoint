@@ -2,6 +2,18 @@
 
 Waypoint is a keyboard-first macOS launcher for finding files, folders, and apps. It requires macOS 14 or later and runs from the menu bar.
 
+## Screenshots
+
+Screenshots use sample files, processes, and speed readings.
+
+![Waypoint search showing matching files and folders](docs/screenshots/search.png)
+
+| Internet speed | Process finder |
+| --- | --- |
+| ![Download and upload dials with bandwidth history](docs/screenshots/speedtest.png) | ![Processes sorted by CPU with PID and memory usage](docs/screenshots/processes.png) |
+| **Mini Calendar** | **World Clock** |
+| ![Month grid with the selected date highlighted](docs/screenshots/calendar.png) | ![Current times in several saved cities](docs/screenshots/world-clock.png) |
+
 ## Install
 
 Download the Apple silicon build from [GitHub Releases](https://github.com/KasperBuilds/waypoint/releases), or build for your Mac with the macOS Command Line Tools:
@@ -15,7 +27,7 @@ The downloadable build uses an ad hoc signature and has no Apple notarization. m
 
 | To | Shortcut |
 | --- | --- |
-| Show or hide Waypoint | Option–Space, or the menu bar icon |
+| Show or hide Waypoint | Command–Space, Option–Space, or the menu bar icon |
 | Select a result | Up or Down |
 | Open a result or run its default action | Return |
 | Browse a selected folder | Option–Return |
@@ -24,6 +36,14 @@ The downloadable build uses an ad hoc signature and has no Apple notarization. m
 | Preview a file | Command–Y |
 | Open the selected result’s action menu | Command–K |
 | Switch between Search, Saved, Clipboard, Snippets, and Workflows | Command–1 through Command–5 |
+
+## Use Command–Space
+
+Waypoint registers Command–Space when available and keeps Option–Space as a fallback.
+
+1. If Alfred opens, go to **Alfred Preferences → General → Alfred Hotkey** and move it to another combination, such as **Control–Option–Space**. [Alfred hotkey settings](https://www.alfredapp.com/help/general/)
+2. If Spotlight opens, go to **System Settings → Keyboard → Keyboard Shortcuts → Spotlight** and change or turn off **Show Spotlight search**. Check **Input Sources** in Keyboard Shortcuts if the key still changes your input language. [Command–Space conflicts](https://www.alfredapp.com/help/troubleshooting/cmd-space/)
+3. With Waypoint running, wait a few seconds and press **Command–Space**. The first item in Waypoint’s menu bar menu shows the available shortcut.
 
 ## Finding things
 
