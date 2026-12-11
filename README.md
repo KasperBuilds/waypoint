@@ -1,0 +1,66 @@
+# Waypoint
+
+Waypoint is a keyboard-first macOS launcher for finding files, folders, and apps. It requires macOS 14 or later and runs from the menu bar.
+
+## Install
+
+Download the Apple silicon build from [GitHub Releases](https://github.com/KasperBuilds/waypoint/releases), or build for your Mac with the macOS Command Line Tools:
+
+```sh
+./build.sh
+open build/Waypoint.app
+```
+
+The downloadable build uses an ad hoc signature and has no Apple notarization. macOS may block it on first launch. Rebuilding can also require you to grant privacy permissions again.
+
+| To | Shortcut |
+| --- | --- |
+| Show or hide Waypoint | Option–Space, or the menu bar icon |
+| Select a result | Up or Down |
+| Open a result or run its default action | Return |
+| Browse a selected folder | Option–Return |
+| Reveal a result in Finder and reset to All search | Command–Return |
+| Leave folder browsing | Escape |
+| Preview a file | Command–Y |
+| Open the selected result’s action menu | Command–K |
+| Switch between Search, Saved, Clipboard, Snippets, and Workflows | Command–1 through Command–5 |
+
+## Finding things
+
+Type part of a name and choose **Files**, **Folders**, or **Apps** to narrow results. Multiple words must all match the name. Paste an absolute path or a path beginning with `~/` to jump directly to it. Use **Content** to find text in documents indexed by Spotlight. Waypoint searches a reusable, in-memory filename index alongside Spotlight. The index covers up to 250,000 entries, starts warming when Waypoint opens, and refreshes when reopened after a minute. Hidden entries, common build folders, and package contents are skipped by the fallback. Browse directly to reach a location outside that search.
+
+The action menu lets you bookmark items, copy paths, and copy or move files and folders. Copies and moves preserve existing items at the destination.
+
+## Clipboard, snippets, and workflows
+
+- Clipboard capture is opt-in. It keeps up to 80 text entries in memory, skips clipboard entries marked concealed or transient, and clears on quit. Review what you copy while history is enabled.
+- Snippets are saved locally. Copy a snippet from the Snippets view and paste it into your app. Use `{date}` and `{clipboard}` to insert values when copying.
+- Workflows run ordered steps that open local paths, open web URLs, or copy text. Create or edit them in the Workflows view.
+
+## Full Disk Access
+
+To let Waypoint search protected folders, add Waypoint.app under System Settings → Privacy & Security → Full Disk Access, enable it, and relaunch Waypoint. The filename index also scans iCloud Drive, shared folders, and browsable mounted volumes. The index is capped at 250,000 entries. You can browse an individual location directly by entering its path.
+
+## World Clock
+
+Type `now` to see your local time alongside saved cities. Add or remove cities in **Time Zone Settings** in the launcher or its menu bar menu.
+
+Type `1pm SGT 1am EST` to convert both times to your Mac’s current time zone. Each input uses today’s date in its source time zone. Results include the local date so you can see when a conversion crosses midnight. Press Return to copy the selected result. EST is fixed at UTC−5. Use ET or America/New_York for New York time with daylight saving.
+
+## Kill Process
+
+Type `kill` to list running apps and background processes. Add a name, path fragment, or PID to filter the list. Use the **Sort by** menu to switch between CPU and memory. The list refreshes while the launcher is open.
+
+Press Return to request a quit, or Option–Return to force quit. Confirm the selected process before Waypoint sends the request. The actions menu also lets you copy the PID or executable path. Waypoint stops processes owned by the current user.
+
+## Internet Speed Test
+
+Type `speedtest` and press Return. The dials show activity on the primary network interface while the test runs and hold the final measured download and upload speeds afterward. Other traffic on the interface can affect the live readings. The built-in Apple test also measures idle latency and responsiveness under load. Press Command–L to switch between dials and detailed results. It runs only when requested. Use **Copy Results** for a text summary, or Command–R to rerun.
+
+The **Run** menu also supports Ookla when its official CLI is installed in `/opt/homebrew/bin` or `/usr/local/bin`. Run the CLI in Terminal first to review Ookla’s terms. Its results can include jitter, packet loss, and a shareable result URL.
+
+## Mini Camera and Mini Calendar
+
+Type `cam` or select **Mini Camera** from the Waypoint menu. Press Return or click **Start Camera** to show a mirrored live preview. The camera stops when you hide Waypoint or leave the preview.
+
+Type `cal` or select **Mini Calendar** from the Waypoint menu. Use the arrows or Command–Left and Command–Right to browse months. Click **Today** to jump back, and press Return to copy the selected date. The month grid uses your Mac’s calendar and weekday preferences.

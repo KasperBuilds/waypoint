@@ -1,0 +1,886 @@
+import AppKit
+import SwiftUI
+import Combine
+
+enum Mode: String, CaseIterable {
+    case search = "Search", saved = "Saved", clipboard = "Clipboard", snippets = "Snippets", workflows = "Workflows"
+
+    var icon: String {
+        switch self {
+        case .search: "magnifyingglass"
+        case .saved: "bookmark"
+        case .clipboard: "clipboard"
+        case .snippets: "text.quote"
+        case .workflows: "bolt"
+        }
+    }
+}
+
+struct Row: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let icon: String
+    var hit: Hit?
+    var process: RunningProcess?
+    var action: () -> Void
+}
+
+struct LauncherView: View {
+    @ObservedObject var launcher: Launcher
+    @AppStorage("worldClockZones") private var clockData = Data()
+    @State private var editingClock = false
+    @State private var clockTick = Date()
+    @AppStorage("savedPaths") private var savedData = Data()
+    @AppStorage("snippets") private var snippetData = Data()
+    @AppStorage("workflows") private var workflowData = Data()
+    @AppStorage("captureClipboard") private var captureClipboard = false
+    @FocusState private var searchFocused: Bool
+    @AppStorage("processSort") private var processSort = ProcessSort.cpu
+    @State private var processes: [RunningProcess] = []
+    @State private var processListLoaded = false
+    @State private var processListFailed = false
+    @StateObject private var speed = InternetSpeed()
+    @StateObject private var miniCamera = MiniCamera()
+    @State private var calendarDate = Date()
+    @State private var speedDetails = false
+    @State private var mode = Mode.search
+    @State private var scope = Scope.all
+    @State private var query = ""
+    @State private var directory: URL?
+    @State private var hits: [Hit] = []
+    @State private var index = 0
+    @State private var searching = false
+    @State private var status = ""
+    @State private var editingSnippet: Snippet?
+    @State private var editingWorkflow: Workflow?
+    @State private var actions = false
+    @State private var monitor: Any?
+
+    private let accent = Color.accentColor
+
+    private var saved: [String] { LocalLibrary.decode([String].self, from: savedData, fallback: []) }
+    private var snippets: [Snippet] { LocalLibrary.decode([Snippet].self, from: snippetData, fallback: []) }
+    private var workflows: [Workflow] { LocalLibrary.decode([Workflow].self, from: workflowData, fallback: []) }
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var taskKey: [String] { [mode.rawValue, scope.rawValue, term, directory?.path ?? ""] }
+
+    private var clockZones: Binding<[String]> {
+        Binding(get: { LocalLibrary.decode([String].self, from: clockData, fallback: WorldClock.defaults) },
+                set: { if let data = try? JSONEncoder().encode($0) { clockData = data } })
+    }
+
+    private var utility: LauncherUtility? {
+        guard mode == .search, directory == nil else { return nil }
+        switch term.lowercased() {
+        case "cam", "camera": return .camera
+        case "cal", "calendar": return .calendar
+        default: return nil
+        }
+    }
+
+    private func showUtility(_ item: LauncherUtility) {
+        resetSearch()
+        query = item.rawValue
+    }
+
+    private var showsSpeedTest: Bool {
+        mode == .search && directory == nil && term.lowercased() == "speedtest"
+    }
+
+    private var speedMeters: some View {
+        let live = speed.progress != nil
+        let download = speed.result?.download ?? (live ? speed.downloadSamples.last : nil)
+        let upload = speed.result?.upload ?? (live ? speed.uploadSamples.last : nil)
+        let peak = max(speed.downloadSamples.max() ?? 0, speed.uploadSamples.max() ?? 0,
+                       download ?? 0, upload ?? 0)
+        let maximum = [100.0, 250, 500, 1000, 2500, 5000, 10_000].first { $0 >= peak } ?? 25_000
+        return VStack(spacing: 11) {
+            HStack(spacing: 11) {
+                SpeedMeter(title: "Download", icon: "arrow.down", color: .blue, value: download,
+                           samples: speed.downloadSamples, maximum: maximum)
+                SpeedMeter(title: "Upload", icon: "arrow.up", color: .teal, value: upload,
+                           samples: speed.uploadSamples, maximum: maximum)
+            }
+            .animation(.easeOut(duration: 0.28), value: download)
+            .animation(.easeOut(duration: 0.28), value: upload)
+            if live {
+                Text(download == nil && upload == nil ? "Waiting for live readings…" : "Live network traffic")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let result = speed.result {
+                HStack(spacing: 18) {
+                    ForEach(result.metrics.filter { ["Idle latency", "Jitter", "Packet loss", "Responsiveness under load"].contains($0.label) },
+                            id: \.label) { metric in
+                        Text("\(metric.label)  \(metric.value)").lineLimit(1)
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+            } else if let error = speed.error {
+                Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            } else {
+                Button("Run Speed Test") { startSpeedTest(.apple) }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var speedRows: [Row] {
+        if let provider = speed.progress {
+            return [Row(id: "speed-progress", title: "Testing connection…", subtitle: provider.rawValue,
+                        icon: "gauge.with.dots.needle.67percent") { }]
+        }
+        guard let result = speed.result else {
+            return [Row(id: "speed-start", title: "Run Speed Test",
+                        subtitle: speed.error ?? SpeedProvider.apple.rawValue, icon: "gauge.with.dots.needle.67percent") {
+                startSpeedTest(.apple)
+            }]
+        }
+        var rows = result.metrics.map { label, value in
+            Row(id: "speed-\(label)", title: value, subtitle: label, icon: "speedometer") { copy("\(label): \(value)") }
+        }
+        if let url = result.resultURL {
+            rows.append(Row(id: "speed-result-link", title: "View Speedtest Result", subtitle: url.host ?? result.provider.rawValue,
+                            icon: "link") { open(url) })
+        }
+        return rows
+    }
+
+    private func toggleSpeedDetails() {
+        speedDetails.toggle()
+        index = 0
+        actions = false
+    }
+
+    private func startSpeedTest(_ provider: SpeedProvider) {
+        index = 0
+        status = ""
+        actions = false
+        if speed.progress == nil { speedDetails = false }
+        speed.start(provider)
+    }
+
+    private var processFilter: String? {
+        guard mode == .search, directory == nil else { return nil }
+        let words = term.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard words.first?.lowercased() == "kill" else { return nil }
+        return words.count == 2 ? String(words[1]) : ""
+    }
+
+    private var processResults: [RunningProcess] {
+        guard let filter = processFilter else { return [] }
+        return processes.filter { $0.matches(filter) }.sorted(by: processSort.precedes)
+    }
+
+    private func processRow(_ process: RunningProcess) -> Row {
+        let memory = ByteCountFormatter.string(fromByteCount: process.memoryKiB * 1024, countStyle: .memory)
+        let cpu = process.cpu.formatted(.number.precision(.fractionLength(1)))
+        return Row(id: process.id, title: process.name, subtitle: "PID \(process.pid) · \(cpu)% CPU · \(memory)",
+                   icon: "waveform.path", process: process) { confirmStop(process, force: false) }
+    }
+
+    private var showsClock: Bool { mode == .search && directory == nil && term.lowercased() == "now" }
+
+    private var clockInputs: [WorldClock.Input] {
+        guard mode == .search, directory == nil else { return [] }
+        return WorldClock.parse(term)
+    }
+
+    private func clockRow(id: String, date: Date, zone: TimeZone, label: String) -> Row {
+        let time = WorldClock.time(date, zone: zone)
+        let day = WorldClock.day(date, zone: zone)
+        return Row(id: id, title: time, subtitle: "\(label) · \(day)", icon: "clock") {
+            copy("\(time) · \(day) · \(label)")
+        }
+    }
+
+    private var clockRows: [Row] {
+        let local = TimeZone.autoupdatingCurrent
+        if showsClock {
+            let now = clockTick
+            let localRow = clockRow(id: "clock-local", date: now, zone: local,
+                                    label: "Local · \(WorldClock.name(local.identifier))")
+            let cities = clockZones.wrappedValue.compactMap { id -> Row? in
+                guard let zone = TimeZone(identifier: id), zone.identifier != local.identifier else { return nil }
+                return clockRow(id: id, date: now, zone: zone, label: WorldClock.name(id))
+            }
+            return [localRow] + cities
+        }
+        return clockInputs.enumerated().map { position, input in
+            let id = "clock-input-\(position)"
+            guard let date = input.instant(on: clockTick) else {
+                return Row(id: id, title: "Time does not occur today", subtitle: input.label, icon: "clock") { }
+            }
+            let source = WorldClock.time(date, zone: input.zone)
+            return clockRow(id: id, date: date, zone: local,
+                            label: "\(source) \(input.label) → \(WorldClock.name(local.identifier))")
+        }
+    }
+
+    private func matches(_ text: String) -> Bool { term.isEmpty || text.localizedStandardContains(term) }
+
+    private func fileRow(_ hit: Hit) -> Row {
+        Row(id: hit.id, title: hit.app ? hit.url.deletingPathExtension().lastPathComponent : hit.name,
+            subtitle: hit.location, icon: hit.folder ? "folder.fill" : hit.app ? "app" : "doc",
+            hit: hit) { open(hit.url) }
+    }
+
+    private var rows: [Row] {
+        switch mode {
+        case .search:
+            if showsSpeedTest { return speedRows }
+            if processFilter != nil { return processResults.map(processRow) }
+            if showsClock || !clockInputs.isEmpty { return clockRows }
+            if directory == nil && term.isEmpty {
+                guard scope == .all || scope == .folders else { return [] }
+                let home = FileManager.default.homeDirectoryForCurrentUser
+                let locations = [home] + ["Documents", "Downloads"].map { home.appendingPathComponent($0) } + [URL(fileURLWithPath: "/")]
+                return locations.map { url in
+                    Row(id: url.path, title: url == home ? "Home" : url.path == "/" ? "Macintosh HD" : url.lastPathComponent,
+                        subtitle: url.path, icon: "folder.fill", hit: Hit(url: url, folder: true)) { browse(url) }
+                }
+            }
+            if directory == nil, term.hasPrefix("/") || term.hasPrefix("~") {
+                if let url = LocalLibrary.openTarget(term) {
+                    var folder: ObjCBool = false
+                    _ = FileManager.default.fileExists(atPath: url.path, isDirectory: &folder)
+                    return [fileRow(Hit(url: url, folder: folder.boolValue && url.pathExtension != "app"))]
+                }
+            }
+            return hits.map(fileRow)
+        case .saved:
+            return saved.filter(matches).map { path in
+                var folder: ObjCBool = false
+                _ = FileManager.default.fileExists(atPath: path, isDirectory: &folder)
+                let url = URL(fileURLWithPath: path)
+                return fileRow(Hit(url: url, folder: folder.boolValue && url.pathExtension != "app"))
+            }
+        case .clipboard:
+            return launcher.clipboard.filter(matches).map { value in
+                Row(id: value, title: value, subtitle: "Copy to clipboard", icon: "clipboard") { copy(value) }
+            }
+        case .snippets:
+            return snippets.filter { matches($0.name) || matches($0.text) }.map { snippet in
+                Row(id: snippet.id.uuidString, title: snippet.name, subtitle: snippet.text, icon: "text.quote") {
+                    let value = snippet.text.replacingOccurrences(of: "{date}", with: Date.now.formatted(date: .abbreviated, time: .omitted))
+                        .replacingOccurrences(of: "{clipboard}", with: NSPasteboard.general.string(forType: .string) ?? "")
+                    copy(value)
+                }
+            }
+        case .workflows:
+            return workflows.filter { matches($0.name) }.map { workflow in
+                Row(id: workflow.id.uuidString, title: workflow.name, subtitle: workflow.steps.map(\.kind.rawValue).joined(separator: " → "), icon: "bolt") {
+                    run(workflow)
+                }
+            }
+        }
+    }
+
+    private var selected: Row? { rows.indices.contains(index) ? rows[index] : nil }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            options
+            if utility == .camera {
+                MiniCameraView(camera: miniCamera)
+            } else if utility == .calendar {
+                MiniCalendarView(selected: $calendarDate, calendar: .autoupdatingCurrent, copy: copy)
+            } else if showsSpeedTest && !speedDetails {
+                speedMeters
+            } else {
+                results
+            }
+            if !status.isEmpty {
+                Text(status)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
+        }
+        .frame(width: 610, height: 360)
+        .background {
+            RoundedRectangle(cornerRadius: 14)
+                .fill(.regularMaterial)
+                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.10)) }
+        }
+        .task(id: taskKey) { await refresh() }
+        .onReceive(launcher.$utilityRequest.compactMap { $0 }) { showUtility($0) }
+        .onChange(of: utility) { _, item in
+            if item != .camera { miniCamera.stop() }
+            if item == .calendar { calendarDate = .now }
+        }
+        .onChange(of: launcher.panelVisible) { _, visible in
+            if !visible { miniCamera.stop() }
+        }
+        .onDisappear { miniCamera.stop() }
+        .task(id: launcher.panelVisible && processFilter != nil) { await refreshProcesses() }
+        .onChange(of: query) { _, _ in
+            index = 0; status = ""; hits = []; actions = false
+            if showsClock || !clockInputs.isEmpty { clockTick = .now }
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now in
+            if showsClock && Int(now.timeIntervalSince1970 / 60) != Int(clockTick.timeIntervalSince1970 / 60) {
+                clockTick = now
+            }
+        }
+        .onChange(of: launcher.clockSettingsRequest) { _, _ in editingClock = true }
+        .sheet(isPresented: $editingClock) { ClockSettings(zones: clockZones) }
+        .onChange(of: launcher.focusRequest) { _, _ in searchFocused = true }
+        .onAppear {
+            searchFocused = true
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                guard let window = event.window, window === launcher.panel || window.sheetParent === launcher.panel else {
+                    return event
+                }
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "a",
+                   let editor = window.firstResponder as? NSText, editor.isEditable {
+                    editor.selectAll(nil)
+                    return nil
+                }
+                guard window === launcher.panel, !editingClock, editingSnippet == nil, editingWorkflow == nil else {
+                    return event
+                }
+                return handle(event) ? nil : event
+            }
+        }
+        .onDisappear {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+        .sheet(item: $editingSnippet) { snippet in
+            SnippetEditor(snippet: snippet) { value in
+                var values = snippets
+                if let i = values.firstIndex(where: { $0.id == value.id }) { values[i] = value } else { values.append(value) }
+                if let data = try? JSONEncoder().encode(values) { snippetData = data }
+            }
+        }
+        .sheet(item: $editingWorkflow) { workflow in
+            WorkflowEditor(workflow: workflow) { value in
+                var values = workflows
+                if let i = values.firstIndex(where: { $0.id == value.id }) { values[i] = value } else { values.append(value) }
+                if let data = try? JSONEncoder().encode(values) { workflowData = data }
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: mode.icon)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(placeholder, text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 21))
+                .focused($searchFocused)
+                .accessibilityLabel(placeholder)
+            if searching {
+                ProgressView().controlSize(.small).accessibilityLabel("Searching")
+            }
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+            if mode == .search && directory == nil && utility == nil && processFilter == nil && !showsSpeedTest && !showsClock && clockInputs.isEmpty {
+                Picker("File type", selection: $scope) {
+                    ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .onChange(of: scope) { _, _ in index = 0; hits = []; actions = false; searchFocused = true }
+            }
+            Menu {
+                ForEach(Mode.allCases, id: \.self) { item in
+                    Button { switchMode(item) } label: {
+                        Label(item.rawValue, systemImage: mode == item ? "checkmark" : item.icon)
+                    }
+                }
+                Divider()
+                Button("Kill Process", systemImage: "waveform.path") {
+                    resetSearch()
+                    query = "kill "
+                }
+                Button("Speed Test", systemImage: "speedometer") {
+                    resetSearch()
+                    query = "speedtest"
+                }
+                Button(LauncherUtility.camera.title, systemImage: LauncherUtility.camera.icon) { showUtility(.camera) }
+                Button(LauncherUtility.calendar.title, systemImage: LauncherUtility.calendar.icon) { showUtility(.calendar) }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Switch mode")
+            .help("Switch mode")
+        }.padding(.horizontal, 16).padding(.vertical, 13)
+    }
+
+    private var placeholder: String {
+        switch mode {
+        case .search: directory == nil ? "Find a file, folder, or app" : "Filter this folder"
+        case .saved: "Search saved locations"
+        case .clipboard: "Search clipboard history"
+        case .snippets: "Search snippets"
+        case .workflows: "Search workflows"
+        }
+    }
+
+    @ViewBuilder private var options: some View {
+        switch mode {
+        case .search:
+            if utility == .camera {
+                contextBar {
+                    Text("Mini Camera").foregroundStyle(.secondary)
+                    Spacer()
+                    if miniCamera.state == .live || miniCamera.state == .starting {
+                        Button("Stop Camera") { miniCamera.stop() }
+                    }
+                }
+            } else if showsSpeedTest {
+                contextBar {
+                    Text(speed.progress?.rawValue ?? speed.result?.provider.rawValue ?? "Internet Speed").foregroundStyle(.secondary)
+                    Spacer()
+                    if speed.progress != nil {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel") { speed.cancel() }
+                    } else {
+                        if let result = speed.result {
+                            Button(speedDetails ? "Show Dials" : "Details") { toggleSpeedDetails() }
+                                .help("Toggle detailed results (⌘L)")
+                            Button("Copy Results") { copy(result.summary) }
+                        }
+                        Menu("Run") {
+                            Button(SpeedProvider.apple.rawValue) { startSpeedTest(.apple) }
+                            if SpeedProvider.ooklaExecutable != nil {
+                                Button(SpeedProvider.ookla.rawValue) { startSpeedTest(.ookla) }
+                            } else if let url = URL(string: "https://www.speedtest.net/apps/cli") {
+                                Button("Get Ookla CLI…") { open(url) }
+                            }
+                        }.fixedSize()
+                    }
+                }
+            } else if processFilter != nil {
+                contextBar {
+                    Text("Processes").foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Sort by", selection: $processSort) {
+                        ForEach(ProcessSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.fixedSize()
+                    .onChange(of: processSort) { _, _ in index = 0; actions = false }
+                }
+            } else if showsClock || !clockInputs.isEmpty {
+                contextBar {
+                    Text(showsClock ? "World Clock" : "Local time").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Time Zone Settings", systemImage: "gearshape") { editingClock = true }
+                }
+            } else if let directory {
+                contextBar {
+                    if directory.path != "/" {
+                        Button { browse(directory.deletingLastPathComponent()) } label: { Image(systemName: "arrow.up") }
+                            .help("Parent folder").accessibilityLabel("Parent folder")
+                    }
+                    Text((directory.path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("All locations") { resetSearch() }
+                }
+            }
+        case .saved:
+            EmptyView()
+        case .clipboard:
+            contextBar {
+                Toggle("Capture copied text", isOn: $captureClipboard).toggleStyle(.switch).controlSize(.mini)
+                    .onChange(of: captureClipboard) { _, enabled in if !enabled { launcher.clipboard = []; index = 0 } }
+                Spacer()
+                Button("Clear history") { launcher.clipboard = []; index = 0 }.disabled(launcher.clipboard.isEmpty)
+            }
+        case .snippets:
+            contextBar {
+                Button("New snippet", systemImage: "plus") { editingSnippet = Snippet(name: "", text: "") }
+                Spacer()
+            }
+        case .workflows:
+            contextBar {
+                Button("New workflow", systemImage: "plus") { editingWorkflow = Workflow(name: "", steps: [Step()]) }
+                Spacer()
+            }
+        }
+    }
+
+    private func contextBar<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 9, content: content)
+            .buttonStyle(.borderless)
+            .font(.system(size: 12))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+    }
+
+    private var results: some View {
+        let displayedRows = rows
+        return ScrollViewReader { reader in
+            ScrollView {
+                if displayedRows.isEmpty {
+                    Text(emptyMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 42)
+                } else {
+                    LazyVStack(spacing: 4) {
+                        ForEach(Array(displayedRows.enumerated()), id: \.element.id) { position, row in
+                            HStack(spacing: 10) {
+                                Button {
+                                    index = position
+                                    row.action()
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: row.icon).foregroundStyle(position == index ? accent : .secondary)
+                                            .frame(width: 27, height: 27)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(row.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                                            Text(row.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+                                                .lineLimit(1).truncationMode(.middle)
+                                        }
+                                        Spacer()
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                if position == index {
+                                    Button { actions.toggle() } label: {
+                                        Image(systemName: "ellipsis.circle").font(.system(size: 16)).frame(width: 28, height: 30)
+                                    }.buttonStyle(.plain).accessibilityLabel("Actions")
+                                        .popover(isPresented: $actions, arrowEdge: .trailing) { actionList(row) }
+                                }
+                            }.padding(.horizontal, 9).frame(height: 40)
+                                .background(position == index ? accent.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                                .id(row.id)
+                        }
+                    }.padding(.horizontal, 14).padding(.vertical, 4)
+                }
+            }.onChange(of: index) { _, _ in if let selected { reader.scrollTo(selected.id) } }
+                .onChange(of: displayedRows.first?.id) { _, id in
+                    if processFilter == nil || index == 0, let id { reader.scrollTo(id, anchor: .top) }
+                }
+        }
+    }
+
+    private var emptyMessage: String {
+        switch mode {
+        case .search:
+            if processFilter != nil {
+                if processListFailed { return "Couldn’t read the process list" }
+                return processListLoaded ? "No matching processes" : "Loading processes…"
+            }
+            if searching { return "Searching…" }
+            if term.isEmpty && directory == nil { return "Type a search term" }
+            if directory != nil { return "No matching items in this folder" }
+            if scope == .content { return "No content matches in the Spotlight index" }
+            return "No matches. Try another term or browse a folder."
+        case .saved: return "Bookmark a search result to see it here"
+        case .clipboard: return captureClipboard ? "Copied text will appear here" : "Enable clipboard capture to start a local session history"
+        case .snippets: return "Save frequently used text as a snippet"
+        case .workflows: return "Create a workflow to run a series of actions"
+        }
+    }
+
+    @ViewBuilder private func actionList(_ row: Row) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if let process = row.process {
+                Button("Quit") { actions = false; confirmStop(process, force: false) }.disabled(!process.canStop)
+                Button("Force Quit") { actions = false; confirmStop(process, force: true) }.disabled(!process.canStop)
+                Button("Copy PID") { actions = false; copy(String(process.pid)) }
+                Button("Copy Executable Path") { actions = false; copy(process.path) }
+            } else if showsSpeedTest {
+                if let result = speed.result {
+                    Button("Copy Results") { actions = false; copy(result.summary) }
+                    if let url = result.resultURL {
+                        Button("Copy Result Link") { actions = false; copy(url.absoluteString) }
+                    }
+                } else if speed.progress != nil {
+                    Button("Cancel Test") { actions = false; speed.cancel() }
+                } else {
+                    Button("Run Speed Test") { startSpeedTest(.apple) }
+                }
+            } else if let hit = row.hit {
+                Button("Open") { actions = false; open(hit.url) }
+                if hit.folder { Button("Browse folder") { actions = false; browse(hit.url) } }
+                Button("Reveal in Finder") { actions = false; reveal(hit) }
+                Button("Quick Look") { actions = false; launcher.preview(hit.url) }
+                Button("Copy path") { actions = false; copy(hit.url.path) }
+                Button("Copy to folder…") { actions = false; transfer(hit, move: false) }
+                Button("Move to folder…") { actions = false; transfer(hit, move: true) }
+                Button(saved.contains(hit.id) ? "Remove bookmark" : "Bookmark") {
+                    let values = saved.contains(hit.id) ? saved.filter { $0 != hit.id } : saved + [hit.id]
+                    if let data = try? JSONEncoder().encode(values) { savedData = data }
+                    actions = false
+                    index = min(index, max(0, rows.count - 1))
+                }
+            } else if let snippet = snippets.first(where: { $0.id.uuidString == row.id }), mode == .snippets {
+                Button("Copy snippet") { actions = false; row.action() }
+                Button("Edit snippet") { actions = false; editingSnippet = snippet }
+                Button("Delete snippet") {
+                    actions = false
+                    if let data = try? JSONEncoder().encode(snippets.filter { $0.id != snippet.id }) { snippetData = data }
+                    index = 0
+                }
+            } else if let workflow = workflows.first(where: { $0.id.uuidString == row.id }), mode == .workflows {
+                Button("Run workflow") { actions = false; row.action() }
+                Button("Edit workflow") { actions = false; editingWorkflow = workflow }
+                Button("Delete workflow") {
+                    actions = false
+                    if let data = try? JSONEncoder().encode(workflows.filter { $0.id != workflow.id }) { workflowData = data }
+                    index = 0
+                }
+            } else {
+                Button("Copy") { actions = false; row.action() }
+                Button("Save as snippet") { actions = false; editingSnippet = Snippet(name: "", text: row.title) }
+            }
+        }.buttonStyle(.plain).padding(15)
+    }
+
+    private func refreshProcesses() async {
+        guard launcher.panelVisible, processFilter != nil else { return }
+        processListLoaded = false
+        processListFailed = false
+        while !Task.isCancelled {
+            do {
+                let latest = try await RunningProcess.snapshot()
+                guard !Task.isCancelled else { return }
+                let selectedID = selected?.id
+                processes = latest
+                processListLoaded = true
+                processListFailed = false
+                index = selectedID.flatMap { id in processResults.firstIndex { $0.id == id } } ?? 0
+            } catch {
+                guard !Task.isCancelled else { return }
+                processListFailed = true
+            }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        }
+    }
+
+    private func confirmStop(_ process: RunningProcess, force: Bool) {
+        guard process.canStop else {
+            status = "This process can’t be stopped from Waypoint"
+            return
+        }
+        let alert = NSAlert()
+        let verb = force ? "Force quit" : "Quit"
+        alert.messageText = "\(verb) \(process.name)?"
+        alert.informativeText = "PID \(process.pid). Unsaved work may be lost."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: verb).keyEquivalent = ""
+        alert.beginSheetModal(for: launcher.panel) { response in
+            guard response == .alertSecondButtonReturn else { return }
+            Task { status = await process.stop(force: force) }
+        }
+    }
+
+    private func refresh() async {
+        guard mode == .search, utility == nil, processFilter == nil, !showsSpeedTest, !showsClock, clockInputs.isEmpty, directory != nil || !term.isEmpty else { searching = false; return }
+        let text = term
+        let currentScope = directory == nil ? scope : .all
+        let currentDirectory = directory
+        searching = true
+        await withTaskGroup(of: [Hit].self) { group in
+            if currentScope != .content {
+                group.addTask { await Search.local(text, scope: currentScope, directory: currentDirectory) }
+            }
+            if currentDirectory == nil {
+                group.addTask {
+                    do { try await Task.sleep(for: .milliseconds(95)) } catch { return [] }
+                    return await Search.spotlight(text, scope: currentScope)
+                }
+            }
+            for await found in group {
+                guard !Task.isCancelled else { return }
+                let selectedID = index > 0 ? selected?.id : nil
+                hits = Search.merge(hits, found, text: text)
+                index = selectedID.flatMap { id in hits.firstIndex { $0.id == id } } ?? 0
+            }
+        }
+        if !Task.isCancelled { searching = false }
+    }
+
+    private func browse(_ url: URL) {
+        switchMode(.search)
+        directory = url.standardizedFileURL
+        query = ""
+        hits = []
+        index = 0
+        searchFocused = true
+    }
+
+    private func resetSearch() {
+        switchMode(.search)
+        directory = nil
+        scope = .all
+        query = ""
+        hits = []
+        index = 0
+        actions = false
+        status = ""
+        searchFocused = true
+    }
+
+    private func switchMode(_ value: Mode) {
+        guard value != mode else { return }
+        mode = value
+        query = ""
+        directory = nil
+        hits = []
+        index = 0
+        status = ""
+        actions = false
+        searchFocused = true
+    }
+
+    private func open(_ url: URL) {
+        if NSWorkspace.shared.open(url) { launcher.hide() } else { status = "Couldn’t open this item" }
+    }
+
+    private func reveal(_ hit: Hit) {
+        resetSearch()
+        launcher.hide()
+        NSWorkspace.shared.activateFileViewerSelecting([hit.url])
+    }
+
+    private func transfer(_ hit: Hit, move: Bool) {
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = true
+        picker.prompt = move ? "Move" : "Copy"
+        picker.beginSheetModal(for: launcher.panel) { response in
+            guard response == .OK, let folder = picker.url else { return }
+            let target = folder.appendingPathComponent(hit.name, isDirectory: hit.folder)
+            Task(priority: .userInitiated) {
+                let message = await Task.detached {
+                    let manager = FileManager.default
+                    do {
+                        if move { try manager.moveItem(at: hit.url, to: target) }
+                        else { try manager.copyItem(at: hit.url, to: target) }
+                        return move ? "Moved to \(folder.lastPathComponent)" : "Copied to \(folder.lastPathComponent)"
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }.value
+                status = message
+                if move && !FileManager.default.fileExists(atPath: hit.url.path) {
+                    hits.removeAll { $0.id == hit.id }
+                    let paths = saved.map { $0 == hit.id ? target.path : $0 }
+                    var seen = Set<String>()
+                    if let data = try? JSONEncoder().encode(paths.filter { seen.insert($0).inserted }) {
+                        savedData = data
+                    }
+                    index = min(index, max(0, rows.count - 1))
+                }
+            }
+        }
+    }
+
+    private func copy(_ text: String) {
+        launcher.copy(text)
+        status = "Copied to clipboard"
+    }
+
+    private func run(_ workflow: Workflow) {
+        let targets = workflow.steps.map { $0.kind == .open ? LocalLibrary.openTarget($0.value) : nil }
+        guard zip(workflow.steps, targets).allSatisfy({ $0.kind == .copy || $1 != nil }) else {
+            status = "A workflow target is unavailable"
+            return
+        }
+        var failed = false
+        for (step, url) in zip(workflow.steps, targets) {
+            if let url {
+                if !NSWorkspace.shared.open(url) { failed = true }
+            } else { launcher.copy(step.value) }
+        }
+        status = failed ? "A workflow step couldn’t open its target" : "Workflow completed"
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        let command = event.modifierFlags.contains(.command)
+        switch event.keyCode {
+        case 53:
+            if actions { actions = false }
+            else if showsSpeedTest && speed.progress != nil { speed.cancel() }
+            else if directory != nil || processFilter != nil || showsSpeedTest || utility != nil { resetSearch() }
+            else { launcher.hide() }
+        case 123 where command && utility == .calendar, 124 where command && utility == .calendar:
+            let offset = event.keyCode == 123 ? -1 : 1
+            if let date = Calendar.autoupdatingCurrent.date(byAdding: .month, value: offset, to: calendarDate) { calendarDate = date }
+        case 125, 126:
+            guard utility == nil, !showsSpeedTest || speedDetails, !rows.isEmpty else { return false }
+            let direction = event.keyCode == 125 ? 1 : -1
+            index = min(max(0, index + direction), rows.count - 1)
+        case 36, 76:
+            if utility == .camera {
+                if miniCamera.state == .live || miniCamera.state == .starting { miniCamera.stop() }
+                else { miniCamera.start() }
+                return true
+            }
+            if utility == .calendar {
+                copy(calendarDate.formatted(date: .complete, time: .omitted))
+                return true
+            }
+            if showsSpeedTest && !speedDetails {
+                if let result = speed.result { copy(result.summary) }
+                else if speed.progress == nil { startSpeedTest(.apple) }
+                return true
+            }
+            guard let selected else { return false }
+            if command, let hit = selected.hit { reveal(hit) }
+            else if event.modifierFlags.contains(.option), let process = selected.process { confirmStop(process, force: true) }
+            else if event.modifierFlags.contains(.option), let hit = selected.hit, hit.folder { browse(hit.url) }
+            else { selected.action() }
+        default:
+            guard command else { return false }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "k" where utility == nil && (!showsSpeedTest || speedDetails) && selected != nil: actions.toggle()
+            case "l" where showsSpeedTest && speed.result != nil: toggleSpeedDetails()
+            case "r" where showsSpeedTest: startSpeedTest(speed.result?.provider ?? .apple)
+            case "y": if let hit = selected?.hit { launcher.preview(hit.url) } else { return false }
+            case "1": switchMode(.search)
+            case "2": switchMode(.saved)
+            case "3": switchMode(.clipboard)
+            case "4": switchMode(.snippets)
+            case "5": switchMode(.workflows)
+            default: return false
+            }
+        }
+        return true
+    }
+}
+
+struct SnippetEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var snippet: Snippet
+    let save: (Snippet) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit snippet").font(.title2.bold())
+            TextField("Name", text: $snippet.name)
+            TextEditor(text: $snippet.text).font(.system(.body, design: .monospaced)).frame(height: 100)
+                .accessibilityLabel("Snippet text")
+            Text("Use {date} or {clipboard} to insert a value when you copy.").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save(snippet); dismiss() }.keyboardShortcut(.defaultAction)
+                    .disabled(snippet.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || snippet.text.isEmpty)
+            }
+        }.padding(24).frame(width: 450)
+    }
+}
