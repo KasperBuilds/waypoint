@@ -7,9 +7,10 @@ enum ChromeSearch {
 
     static let applicationIcon = applicationURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
 
-    static func url(for query: String) -> URL? {
+    static func url(for query: String, hasLocalMatches: Bool = false) -> URL? {
+        let minimumWords = hasLocalMatches ? 3 : 2
         guard !query.hasPrefix("/"), !query.hasPrefix("~"),
-              query.split(whereSeparator: \.isWhitespace).count >= 3 else { return nil }
+              query.split(whereSeparator: \.isWhitespace).count >= minimumWords else { return nil }
 
         var components = URLComponents()
         components.scheme = "https"

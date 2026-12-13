@@ -8,7 +8,8 @@ enum PreferredApps {
             (["com.apple.Terminal"], ["terminal"]),
             (["ru.keepcoder.Telegram", "org.telegram.desktop"], ["telegram"]),
             (["com.apple.FaceTime"], ["facetime"]),
-            (["com.apple.mail"], ["mail"])
+            (["com.apple.mail"], ["mail"]),
+            (["com.apple.iCal"], ["calendar"])
         ]
         return definitions.compactMap { app in
             guard let url = app.identifiers.lazy.compactMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:)).first

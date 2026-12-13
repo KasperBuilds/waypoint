@@ -3,8 +3,8 @@ import SwiftUI
 import Combine
 import UniformTypeIdentifiers
 
-enum Mode: String, CaseIterable {
-    case search = "Search", saved = "Saved", clipboard = "Clipboard", snippets = "Snippets", workflows = "Workflows"
+enum Mode: String {
+    case search = "Search", saved = "Saved", clipboard = "Clipboard", snippets = "Snippets", workflows = "Workflows", spotify = "Spotify"
 
     var icon: String {
         switch self {
@@ -13,6 +13,7 @@ enum Mode: String, CaseIterable {
         case .clipboard: "clipboard"
         case .snippets: "text.quote"
         case .workflows: "bolt"
+        case .spotify: "music.note"
         }
     }
 }
@@ -25,13 +26,20 @@ struct Row: Identifiable {
     var hit: Hit?
     var process: RunningProcess?
     var applicationIcon: NSImage?
+    var artworkURL: URL?
     var action: () -> Void
 }
 
 struct LauncherView: View {
     @ObservedObject var launcher: Launcher
+    @ObservedObject var spotifyPlayback: SpotifyPlayback
     @AppStorage("worldClockZones") private var clockData = Data()
     @State private var editingClock = false
+    @State private var editingSpotify = false
+    @StateObject private var spotify = SpotifyIntegration()
+    @State private var pendingTrack: SpotifyDesktop.Track?
+    private var startingSpotifyTrack: Bool { pendingTrack != nil }
+    @AppStorage("spotifyPlaybackEnabled") private var spotifyPlaybackEnabled = false
     @State private var clockTick = Date()
     @AppStorage("appLaunchHistory") private var launchHistoryData = Data()
     @State private var rankingVersion = 0
@@ -53,6 +61,7 @@ struct LauncherView: View {
     @State private var query = ""
     @State private var directory: URL?
     @State private var hits: [Hit] = []
+    @State private var hitsTerm = ""
     @State private var droppedHits: [Hit] = []
     @State private var index = 0
     @State private var searching = false
@@ -80,16 +89,20 @@ struct LauncherView: View {
 
     private var utility: LauncherUtility? {
         guard mode == .search, directory == nil else { return nil }
-        switch term.lowercased() {
-        case "cam", "camera": return .camera
-        case "cal", "calendar": return .calendar
-        default: return nil
-        }
+        return LauncherUtility.matching(term)
     }
 
     private func showUtility(_ item: LauncherUtility) {
         resetSearch()
-        query = item.rawValue
+        query = item.keyword
+    }
+
+    private static let calculatorIcon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.calculator")
+        .map { NSWorkspace.shared.icon(forFile: $0.path) }
+
+    private var calculation: Calculator.Result? {
+        guard mode == .search, directory == nil, scope == .all else { return nil }
+        return Calculator.evaluate(term)
     }
 
     private var showsSpeedTest: Bool {
@@ -253,9 +266,237 @@ struct LauncherView: View {
             hit: hit) { open(hit.url) }
     }
 
+    private var isSpotifyCommand: Bool {
+        mode == .search && scope == .all && directory == nil
+            && ["sp", "spotify search"].contains(term.lowercased())
+    }
+
+    private var spotifyPreview: Bool { isSpotifyCommand || (mode == .spotify && term.isEmpty) }
+
+    private var monitorsSpotify: Bool {
+        (isSpotifyCommand || mode == .spotify) && launcher.panelVisible && spotifyPlaybackEnabled
+    }
+
+    private static let spotifyPlayerHeight: CGFloat = 76
+
+    private var nowPlaying: some View {
+        HStack(spacing: 10) {
+            if spotifyPlaybackEnabled {
+                switch pendingTrack.map(SpotifyDesktop.Status.track) ?? spotifyPlayback.status {
+                case .track(let track):
+                    spotifyTrack(track)
+                    HStack(spacing: 10) {
+                        Button("Previous Track", systemImage: "backward.end.fill") {
+                            Task { await spotifyPlayback.perform(.previous) }
+                        }
+                        .help("Previous track (⌘←)")
+                        Button {
+                            Task { await spotifyPlayback.perform(.togglePlayback) }
+                        } label: {
+                            Label(track.paused ? "Play" : "Pause", systemImage: track.paused ? "play.fill" : "pause.fill")
+                                .frame(width: 16)
+                        }
+                        .help(track.paused ? "Play (⌘P)" : "Pause (⌘P)")
+                        Button("Next Track", systemImage: "forward.end.fill") {
+                            Task { await spotifyPlayback.perform(.next) }
+                        }
+                        .help("Next track (⌘→)")
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(startingSpotifyTrack || !spotifyPlayback.canControlPlayback)
+                case .closed:
+                    spotifyPlayerMessage("Open Spotify to see what’s playing")
+                case .stopped:
+                    spotifyPlayerMessage("Nothing is playing")
+                case .checking:
+                    spotifyPlayerMessage("Checking Spotify…")
+                case .denied:
+                    spotifyPlayerMessage("Spotify automation access is off")
+                    Button("Automation Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
+                           NSWorkspace.shared.open(url) { launcher.hide() }
+                    }
+                case .unavailable:
+                    spotifyPlayerMessage("Spotify playback is unavailable")
+                }
+            } else {
+                spotifyPlayerMessage("Spotify")
+                Button("Now Playing") { spotifyPlaybackEnabled = true }
+            }
+            if spotifyPreview {
+                Button(spotify.connected ? "Spotify Settings" : "Connect Spotify", systemImage: "gearshape") {
+                    editingSpotify = true
+                }
+                .labelStyle(.iconOnly)
+                .help(spotify.connected ? "Spotify Settings" : "Connect Spotify")
+            }
+        }
+        .buttonStyle(.borderless)
+        .font(.system(size: 14))
+        .padding(.horizontal, 19)
+        .frame(height: spotifyPlaybackEnabled ? Self.spotifyPlayerHeight : 48)
+    }
+
+    private func spotifyPlayerMessage(_ message: String) -> some View {
+        Label(message, systemImage: "music.note")
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func spotifyTrack(_ track: SpotifyDesktop.Track) -> some View {
+        let subtitle = [track.artist, track.paused ? "Paused" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        return HStack(spacing: 12) {
+            AsyncImage(url: track.artworkURL) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                } else {
+                    Image(systemName: "music.note")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.primary.opacity(0.06))
+                }
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title).fontWeight(.medium).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                TimelineView(.periodic(from: track.sampledAt, by: 1)) { context in
+                    spotifyProgress(elapsed: track.elapsed(at: context.date), duration: track.duration)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func spotifyProgress(elapsed: TimeInterval?, duration: TimeInterval?) -> some View {
+        let elapsedText = playbackTime(elapsed)
+        let durationText = playbackTime(duration)
+        return HStack(spacing: 8) {
+            Text(elapsedText)
+            if let elapsed, let duration {
+                ProgressView(value: elapsed, total: duration)
+                    .progressViewStyle(.linear)
+                    .controlSize(.mini)
+            } else {
+                Spacer()
+            }
+            Text(durationText)
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(elapsedText) of \(durationText)")
+    }
+
+    private func playbackTime(_ seconds: TimeInterval?) -> String {
+        guard let seconds else { return "—" }
+        return Duration.seconds(seconds.rounded(.down))
+            .formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    private var spotifyRows: [Row] {
+        let query = term
+        guard !query.isEmpty, let web = SpotifyCatalog.webSearchURL(query) else { return [] }
+        var rows: [Row] = []
+        if spotify.connected && spotify.resultsQuery == query {
+            rows = spotify.results.map { item in
+                Row(id: "spotify-\(item.type)-\(item.id)", title: item.name, subtitle: item.subtitle,
+                    icon: "music.note", applicationIcon: SpotifyIntegration.applicationIcon, artworkURL: item.artworkURL) {
+                    openSpotifyItem(item)
+                }
+            }
+        }
+        let subtitle = spotify.resultsQuery == query ? spotify.searchMessage ?? query : query
+        rows.append(Row(id: "spotify-web", title: "Search on Spotify", subtitle: subtitle,
+                        icon: "music.note", applicationIcon: SpotifyIntegration.applicationIcon) { open(web) })
+        return rows
+    }
+
+    private func openSpotifyItem(_ item: SpotifyItem) {
+        guard item.type == "track" else {
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: SpotifyDesktop.bundleID) != nil,
+               let desktop = URL(string: "spotify:\(item.type):\(item.id)"), NSWorkspace.shared.open(desktop) {
+                finishOpen()
+            } else { open(item.url) }
+            return
+        }
+        guard !startingSpotifyTrack else { return }
+        pendingTrack = SpotifyDesktop.Track(
+            title: item.name, artist: item.artists?.map(\.name).joined(separator: ", ") ?? "",
+            paused: false, artworkURL: item.artworkURL,
+            duration: item.duration_ms.flatMap { $0 > 0 ? Double($0) / 1000 : nil },
+            position: 0, sampledAt: .now
+        )
+        status = ""
+        let selectedQuery = term
+        let maintainFocus = launcher.panel.isKeyWindow
+        Task {
+            defer { pendingTrack = nil }
+            do {
+                if await spotify.playOnMac(id: item.id) {
+                    if mode == .spotify && term == selectedQuery { query = "" }
+                    await spotifyPlayback.synchronizeTrack(title: item.name)
+                    return
+                }
+
+                let workspace = NSWorkspace.shared
+                let observer = workspace.notificationCenter.addObserver(
+                    forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+                ) { notification in
+                    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          app.bundleIdentifier == SpotifyDesktop.bundleID else { return }
+                    MainActor.assumeIsolated {
+                        if maintainFocus && mode == .spotify && term == selectedQuery {
+                            refocusSpotifyPlayer()
+                        }
+                    }
+                }
+                defer { workspace.notificationCenter.removeObserver(observer) }
+                let started = try await spotifyPlayback.playTrack(id: item.id)
+                guard started else { return }
+                await spotifyPlayback.synchronizeTrack(title: item.name)
+                if mode == .spotify && term == selectedQuery {
+                    if maintainFocus { refocusSpotifyPlayer() }
+                    query = ""
+                }
+            } catch SpotifyDesktop.PlaybackError.denied {
+                if mode == .spotify && term == selectedQuery {
+                    status = "Allow Waypoint to control Spotify under Privacy & Security → Automation."
+                }
+            } catch SpotifyDesktop.PlaybackError.notInstalled {
+                if mode == .spotify && term == selectedQuery { status = "Install Spotify to play tracks in the background." }
+            } catch {
+                if mode == .spotify && term == selectedQuery {
+                    status = "Couldn’t play this track in Spotify."
+                }
+            }
+        }
+    }
+
+    private func refocusSpotifyPlayer() {
+        guard launcher.panelVisible, let foregroundApp = NSWorkspace.shared.frontmostApplication,
+              foregroundApp.bundleIdentifier == SpotifyDesktop.bundleID else { return }
+        foregroundApp.hide()
+        NSApp.activate(ignoringOtherApps: true)
+        launcher.panel.makeKeyAndOrderFront(nil)
+    }
+
     private var rows: [Row] {
         switch mode {
         case .search:
+            if isSpotifyCommand { return [] }
+            if let calculation {
+                guard case let .answer(answer) = calculation else { return [] }
+                return [Row(id: "calculator", title: answer, subtitle: "Return to copy",
+                            icon: "equal.circle", applicationIcon: Self.calculatorIcon) {
+                    copy(answer)
+                }]
+            }
             if term.isEmpty, directory == nil, !droppedHits.isEmpty { return droppedHits.map(fileRow) }
             if showsSpeedTest { return speedRows }
             if processFilter != nil { return processResults.map(processRow) }
@@ -274,9 +515,11 @@ struct LauncherView: View {
                     return [fileRow(Hit(url: url, folder: folder.boolValue && url.pathExtension != "app"))]
                 }
             }
-            let available = hits.isEmpty ? PreferredApps.matches(term, scope: scope, directory: directory) : hits
+            let currentHits = hitsTerm == term ? hits : []
+            let available = currentHits.isEmpty ? PreferredApps.matches(term, scope: scope, directory: directory) : currentHits
             let localRows = available.map(fileRow)
-            guard directory == nil, scope == .all, let url = ChromeSearch.url(for: term) else { return localRows }
+            guard directory == nil, scope == .all,
+                  let url = ChromeSearch.url(for: term, hasLocalMatches: !available.isEmpty) else { return localRows }
             let web = Row(id: "chrome-web-search", title: "Search Google in Chrome", subtitle: term,
                           icon: "globe", applicationIcon: ChromeSearch.applicationIcon) {
                 Task {
@@ -315,6 +558,8 @@ struct LauncherView: View {
                     copy(value)
                 }
             }
+        case .spotify:
+            return spotifyRows
         case .workflows:
             return workflows.filter { matches($0.name) }.map { workflow in
                 Row(id: workflow.id.uuidString, title: workflow.name, subtitle: workflow.steps.map(\.kind.rawValue).joined(separator: " → "), icon: "bolt") {
@@ -328,12 +573,13 @@ struct LauncherView: View {
         mode == .search && directory == nil && term.isEmpty && droppedHits.isEmpty && status.isEmpty
     }
 
-    private var sizesToUtility: Bool { utility != nil || (showsSpeedTest && !speedDetails) }
+    private var sizesToContent: Bool { spotifyPreview || utility != nil || (showsSpeedTest && !speedDetails) }
 
     private static let resultHeight: CGFloat = 48
     private static let resultSpacing: CGFloat = 4
 
     private var panelWidth: CGFloat {
+        if spotifyPreview { return 480 }
         switch utility {
         case .camera: return 464
         case .calendar: return 480
@@ -346,10 +592,11 @@ struct LauncherView: View {
         if compact { return headerHeight }
         if processFilter != nil { return 440 }
         let contextHeight: CGFloat = directory != nil || mode == .clipboard || mode == .snippets
-            || mode == .workflows || showsSpeedTest || showsClock || !clockInputs.isEmpty ? 40 : 0
+            || mode == .workflows || mode == .spotify || showsSpeedTest || showsClock || !clockInputs.isEmpty ? 40 : 0
         let statusHeight: CGFloat = status.isEmpty ? 0 : 35
         let resultsHeight = max(105, CGFloat(rows.count) * (Self.resultHeight + Self.resultSpacing) + 8)
-        return min(440, headerHeight + 1 + contextHeight + resultsHeight + statusHeight)
+        let playbackHeight: CGFloat = mode == .spotify && spotifyPlaybackEnabled ? Self.spotifyPlayerHeight : 0
+        return min(440, headerHeight + 1 + contextHeight + playbackHeight + resultsHeight + statusHeight)
     }
 
     private var quickLocations: [(label: String, url: URL)] {
@@ -363,7 +610,10 @@ struct LauncherView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if !compact {
+            if spotifyPreview {
+                Divider()
+                nowPlaying
+            } else if !compact {
                 Divider()
                 options
                 if utility == .camera {
@@ -390,8 +640,8 @@ struct LauncherView: View {
                 }
             }
         }
-        .frame(width: panelWidth, height: sizesToUtility ? nil : panelHeight)
-        .fixedSize(horizontal: false, vertical: sizesToUtility)
+        .frame(width: panelWidth, height: sizesToContent ? nil : panelHeight)
+        .fixedSize(horizontal: false, vertical: sizesToContent)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
             DispatchQueue.main.async { launcher.resizePanel(to: size) }
         }
@@ -408,17 +658,34 @@ struct LauncherView: View {
                 }
         }
         .task(id: taskKey) { await refresh() }
+        .task(id: [mode.rawValue, term, String(spotify.connected)]) {
+            if mode == .spotify { await spotify.search(term) }
+        }
         .onReceive(launcher.$utilityRequest.compactMap { $0 }) { showUtility($0) }
         .onChange(of: utility) { _, item in
             if item != .camera { miniCamera.stop() }
             if item == .calendar { calendarDate = .now }
         }
         .onChange(of: launcher.panelVisible) { _, visible in
-            if !visible { miniCamera.stop() }
+            if !visible {
+                miniCamera.stop()
+                if mode == .spotify || isSpotifyCommand { resetSearch() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            guard launcher.panelVisible, mode == .spotify || isSpotifyCommand, !editingSpotify else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard !NSApp.isActive, launcher.panelVisible, mode == .spotify || isSpotifyCommand,
+                      !editingSpotify, launcher.panel.attachedSheet == nil else { return }
+                launcher.hide()
+            }
         }
         .onDisappear { miniCamera.stop() }
         .task(id: launcher.panelVisible && processFilter != nil) { await refreshProcesses() }
-        .onChange(of: query) { _, _ in
+        .task(id: monitorsSpotify) {
+            if monitorsSpotify { await spotifyPlayback.monitor() }
+        }
+        .onChange(of: term) { _, _ in
             index = 0; status = ""; hits = []; actions = false
             if !term.isEmpty { droppedHits = [] }
             if showsClock || !clockInputs.isEmpty { clockTick = .now }
@@ -430,20 +697,15 @@ struct LauncherView: View {
         }
         .onChange(of: launcher.clockSettingsRequest) { _, _ in editingClock = true }
         .sheet(isPresented: $editingClock) { ClockSettings(zones: clockZones) }
+        .sheet(isPresented: $editingSpotify) { SpotifySettings(spotify: spotify, window: launcher.panel) }
         .onChange(of: launcher.focusRequest) { _, _ in searchFocused = true }
         .onAppear {
             searchFocused = true
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                guard let window = event.window, window === launcher.panel || window.sheetParent === launcher.panel else {
-                    return event
-                }
-                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-                if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "a",
-                   let editor = window.firstResponder as? NSText, editor.isEditable {
-                    editor.selectAll(nil)
-                    return nil
-                }
-                guard window === launcher.panel, !editingClock, editingSnippet == nil, editingWorkflow == nil else {
+                guard let window = event.window ?? NSApp.keyWindow,
+                      window === launcher.panel || window.sheetParent === launcher.panel else { return event }
+                if handleTextEditing(event, in: window) { return nil }
+                guard window === launcher.panel, !editingClock, !editingSpotify, editingSnippet == nil, editingWorkflow == nil else {
                     return event
                 }
                 return handle(event) ? nil : event
@@ -471,7 +733,7 @@ struct LauncherView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: mode.icon)
+            Image(systemName: isSpotifyCommand ? Mode.spotify.icon : mode.icon)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
@@ -487,7 +749,7 @@ struct LauncherView: View {
                 Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
-            if mode == .search && directory == nil && utility == nil && processFilter == nil && !showsSpeedTest && !showsClock && clockInputs.isEmpty {
+            if mode == .search && directory == nil && !isSpotifyCommand && utility == nil && processFilter == nil && !showsSpeedTest && !showsClock && clockInputs.isEmpty {
                 Picker("File type", selection: $scope) {
                     ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
@@ -496,36 +758,6 @@ struct LauncherView: View {
                 .fixedSize()
                 .onChange(of: scope) { _, _ in index = 0; hits = []; actions = false; searchFocused = true }
             }
-            Menu {
-                ForEach(Mode.allCases, id: \.self) { item in
-                    Button { switchMode(item) } label: {
-                        Label(item.rawValue, systemImage: mode == item ? "checkmark" : item.icon)
-                    }
-                }
-                Menu("Browse Folder", systemImage: "folder") {
-                    ForEach(quickLocations, id: \.url) { location in
-                        Button(location.label) { browse(location.url) }
-                    }
-                }
-                Divider()
-                Button("Kill Process", systemImage: "waveform.path") {
-                    resetSearch()
-                    query = "kill "
-                }
-                Button("Speed Test", systemImage: "speedometer") {
-                    resetSearch()
-                    query = "speedtest"
-                }
-                Button(LauncherUtility.camera.title, systemImage: LauncherUtility.camera.icon) { showUtility(.camera) }
-                Button(LauncherUtility.calendar.title, systemImage: LauncherUtility.calendar.icon) { showUtility(.calendar) }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Switch mode")
-            .help("Switch mode")
         }.font(.system(size: 14)).padding(.horizontal, 19).frame(height: LauncherPanel.searchSize.height)
     }
 
@@ -536,6 +768,7 @@ struct LauncherView: View {
         case .clipboard: "Search clipboard history"
         case .snippets: "Search snippets"
         case .workflows: "Search workflows"
+        case .spotify: "Search Spotify"
         }
     }
 
@@ -613,6 +846,18 @@ struct LauncherView: View {
                 Button("New snippet", systemImage: "plus") { editingSnippet = Snippet(name: "", text: "") }
                 Spacer()
             }
+        case .spotify:
+            contextBar {
+                Button { switchMode(.search) } label: { Image(systemName: "chevron.left") }
+                    .help("Back to file search").accessibilityLabel("Back to file search")
+                Text("Spotify").foregroundStyle(.secondary)
+                Spacer()
+                if !spotifyPlaybackEnabled {
+                    Button("Now Playing") { spotifyPlaybackEnabled = true }
+                }
+                Button(spotify.connected ? "Spotify Settings" : "Connect Spotify") { editingSpotify = true }
+            }
+            if spotifyPlaybackEnabled { nowPlaying }
         case .workflows:
             contextBar {
                 Button("New workflow", systemImage: "plus") { editingWorkflow = Workflow(name: "", steps: [Step()]) }
@@ -708,6 +953,21 @@ struct LauncherView: View {
     }
 
     @ViewBuilder private func resultIcon(_ row: Row, selected: Bool) -> some View {
+        if let artworkURL = row.artworkURL {
+            AsyncImage(url: artworkURL) { phase in
+                if let artwork = phase.image {
+                    artwork.resizable().scaledToFit()
+                } else {
+                    fallbackResultIcon(row, selected: selected)
+                }
+            }
+            .accessibilityHidden(true)
+        } else {
+            fallbackResultIcon(row, selected: selected)
+        }
+    }
+
+    @ViewBuilder private func fallbackResultIcon(_ row: Row, selected: Bool) -> some View {
         let nativeIcon = row.applicationIcon ?? row.hit.map { hit in
             hit.app ? NSWorkspace.shared.icon(forFile: hit.id)
                 : NSWorkspace.shared.icon(for: hit.folder ? .folder : UTType(filenameExtension: hit.url.pathExtension) ?? .data)
@@ -725,6 +985,8 @@ struct LauncherView: View {
     private var emptyMessage: String {
         switch mode {
         case .search:
+            if case let .error(message)? = calculation { return message }
+            if calculation == .incomplete { return "Enter a complete expression" }
             if processFilter != nil {
                 if processListFailed { return "Couldn’t read the process list" }
                 return processListLoaded ? "No matching processes" : "Loading processes…"
@@ -738,6 +1000,7 @@ struct LauncherView: View {
         case .clipboard: return captureClipboard ? "Copied text will appear here" : "Enable clipboard capture to start a local session history"
         case .snippets: return "Save frequently used text as a snippet"
         case .workflows: return "Create a workflow to run a series of actions"
+        case .spotify: return "Type a song, artist, album, or playlist"
         }
     }
 
@@ -759,6 +1022,13 @@ struct LauncherView: View {
                 } else {
                     Button("Run Speed Test") { startSpeedTest(.apple) }
                 }
+            } else if mode == .spotify || row.id == "spotify-search" {
+                Button(row.id == "spotify-search" ? "Search Spotify" : "Open in Spotify") {
+                    actions = false
+                    row.action()
+                }
+            } else if row.id == "calculator" {
+                Button("Copy Result") { actions = false; row.action() }
             } else if row.id == "chrome-web-search" {
                 Button("Search Google in Chrome") { actions = false; row.action() }
             } else if let hit = row.hit {
@@ -838,10 +1108,14 @@ struct LauncherView: View {
     }
 
     private func refresh() async {
-        guard mode == .search, utility == nil, processFilter == nil, !showsSpeedTest, !showsClock, clockInputs.isEmpty, directory != nil || !term.isEmpty else { searching = false; return }
+        guard mode == .search, !isSpotifyCommand, utility == nil, calculation == nil, processFilter == nil, !showsSpeedTest, !showsClock, clockInputs.isEmpty, directory != nil || !term.isEmpty else { searching = false; return }
         let text = term
         let currentScope = directory == nil ? scope : .all
         let currentDirectory = directory
+        if hitsTerm != text {
+            hits = []
+            hitsTerm = text
+        }
         let usesAppRanking = currentDirectory == nil && (currentScope == .all || currentScope == .apps)
         let preferred = PreferredApps.matches(text, scope: currentScope, directory: currentDirectory)
         let historyBoosts = usesAppRanking ? launchHistory.boosts(for: text) : [:]
@@ -861,7 +1135,7 @@ struct LauncherView: View {
                 }
             }
             for await found in group {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, text == term else { return }
                 let selectedID = index > 0 ? selected?.id : nil
                 hits = Search.merge(hits, found + preferred, text: text, appBoosts: appBoosts)
                 index = selectedID.flatMap { id in hits.firstIndex { $0.id == id } } ?? 0
@@ -994,14 +1268,34 @@ struct LauncherView: View {
         status = failed ? "A workflow step couldn’t open its target" : "Workflow completed"
     }
 
+    private func handleTextEditing(_ event: NSEvent, in window: NSWindow) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard modifiers == .command, let editor = window.firstResponder as? NSText, editor.isEditable else {
+            return false
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": editor.selectAll(nil)
+        case "v": editor.paste(nil)
+        default: return false
+        }
+        return true
+    }
+
     private func handle(_ event: NSEvent) -> Bool {
         let command = event.modifierFlags.contains(.command)
+        let plainCommand = event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
+        let spotifyTrackShortcut = monitorsSpotify && plainCommand && !startingSpotifyTrack
         switch event.keyCode {
         case 53:
             if actions { actions = false }
+            else if mode == .spotify { switchMode(.search) }
+            else if isSpotifyCommand { resetSearch() }
             else if showsSpeedTest && speed.progress != nil { speed.cancel() }
             else if directory != nil || processFilter != nil || showsSpeedTest || utility != nil || !droppedHits.isEmpty { resetSearch() }
             else { launcher.hide() }
+        case 123 where spotifyTrackShortcut, 124 where spotifyTrackShortcut:
+            let playbackCommand: SpotifyDesktop.Command = event.keyCode == 123 ? .previous : .next
+            Task { await spotifyPlayback.perform(playbackCommand) }
         case 123 where command && utility == .calendar, 124 where command && utility == .calendar:
             let offset = event.keyCode == 123 ? -1 : 1
             if let date = Calendar.autoupdatingCurrent.date(byAdding: .month, value: offset, to: calendarDate) { calendarDate = date }
@@ -1010,6 +1304,10 @@ struct LauncherView: View {
             let direction = event.keyCode == 125 ? 1 : -1
             index = min(max(0, index + direction), rows.count - 1)
         case 36, 76:
+            if isSpotifyCommand {
+                switchMode(.spotify)
+                return true
+            }
             if utility == .camera {
                 if miniCamera.state == .live || miniCamera.state == .starting { miniCamera.stop() }
                 else { miniCamera.start() }
@@ -1032,15 +1330,22 @@ struct LauncherView: View {
         default:
             guard command else { return false }
             switch event.charactersIgnoringModifiers?.lowercased() {
+            case "p" where plainCommand:
+                if !startingSpotifyTrack && !event.isARepeat {
+                    Task { await spotifyPlayback.perform(.togglePlayback) }
+                }
             case "k" where !compact && utility == nil && (!showsSpeedTest || speedDetails) && selected != nil: actions.toggle()
             case "l" where showsSpeedTest && speed.result != nil: toggleSpeedDetails()
             case "r" where showsSpeedTest: startSpeedTest(speed.result?.provider ?? .apple)
             case "y": if let hit = selected?.hit { launcher.preview(hit.url) } else { return false }
-            case "1": switchMode(.search)
+            case "1":
+                if isSpotifyCommand { resetSearch() }
+                else { switchMode(.search) }
             case "2": switchMode(.saved)
             case "3": switchMode(.clipboard)
             case "4": switchMode(.snippets)
             case "5": switchMode(.workflows)
+            case "6": switchMode(.spotify)
             default: return false
             }
         }

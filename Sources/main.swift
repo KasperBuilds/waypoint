@@ -3,11 +3,20 @@ import Carbon
 import Quartz
 import SwiftUI
 
-enum LauncherUtility: String {
+enum LauncherUtility {
     case camera, calendar
 
     var title: String { self == .camera ? "Mini Camera" : "Mini Calendar" }
     var icon: String { self == .camera ? "video" : "calendar" }
+    var keyword: String { self == .camera ? "cam" : "month" }
+
+    static func matching(_ text: String) -> Self? {
+        switch text.lowercased() {
+        case Self.camera.keyword, "camera": .camera
+        case Self.calendar.keyword, "mcal": .calendar
+        default: nil
+        }
+    }
 }
 
 final class LauncherPanel: NSPanel {
@@ -20,6 +29,7 @@ final class LauncherPanel: NSPanel {
 final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPreviewPanelDataSource {
     let panel = LauncherPanel(contentRect: NSRect(origin: .zero, size: LauncherPanel.searchSize),
                               styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+    @MainActor private lazy var spotifyPlayback = SpotifyPlayback()
     @Published var focusRequest = UUID()
     @Published var fileDropTargeted = false
     @Published private(set) var droppedURLs: [URL] = []
@@ -43,7 +53,7 @@ final class Launcher: NSObject, NSApplicationDelegate, ObservableObject, QLPrevi
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
-        let host = FileDropHostingView(rootView: LauncherView(launcher: self))
+        let host = FileDropHostingView(rootView: LauncherView(launcher: self, spotifyPlayback: spotifyPlayback))
         host.registerForDraggedTypes([.fileURL])
         host.dropTargetChanged = { [weak self] in self?.fileDropTargeted = $0 }
         host.filesReceived = { [weak self] in self?.droppedURLs = $0 }
