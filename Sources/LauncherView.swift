@@ -26,6 +26,7 @@ struct Row: Identifiable {
     var hit: Hit?
     var process: RunningProcess?
     var applicationIcon: NSImage?
+    var flag: String?
     var artworkURL: URL?
     var action: () -> Void
 }
@@ -54,6 +55,7 @@ struct LauncherView: View {
     @State private var processListFailed = false
     @StateObject private var speed = InternetSpeed()
     @StateObject private var miniCamera = MiniCamera()
+    @State private var permissionPending = false
     @State private var calendarDate = Date()
     @State private var speedDetails = false
     @State private var mode = Mode.search
@@ -100,9 +102,47 @@ struct LauncherView: View {
     private static let calculatorIcon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.calculator")
         .map { NSWorkspace.shared.icon(forFile: $0.path) }
 
+    @State private var currencyRates: CurrencyConversion.Rates?
+    @State private var ratesUnavailable = false
+
+    private var conversion: CurrencyConversion? {
+        guard mode == .search, directory == nil, scope == .all else { return nil }
+        return CurrencyConversion(term)
+    }
+
+    private func refreshRates() async {
+        while !Task.isCancelled {
+            if let currencyRates, !ratesUnavailable {
+                let remaining = 60 - Date.now.timeIntervalSince(currencyRates.fetched)
+                if remaining > 0 {
+                    do { try await Task.sleep(for: .seconds(remaining)) }
+                    catch { return }
+                }
+            }
+            do {
+                let latest = try await CurrencyConversion.Rates.fetch()
+                guard !Task.isCancelled else { return }
+                currencyRates = latest
+                ratesUnavailable = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                ratesUnavailable = true
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+    }
+
     private var calculation: Calculator.Result? {
         guard mode == .search, directory == nil, scope == .all else { return nil }
         return Calculator.evaluate(term)
+    }
+
+    private var resetOnDismiss: Bool {
+        mode == .spotify || isSpotifyCommand || utility == .calendar || showsToday
+    }
+
+    private var showsToday: Bool {
+        mode == .search && scope == .all && directory == nil && term.lowercased() == "today"
     }
 
     private var showsSpeedTest: Bool {
@@ -224,7 +264,7 @@ struct LauncherView: View {
 
     private var clockInputs: [WorldClock.Input] {
         guard mode == .search, directory == nil else { return [] }
-        return WorldClock.parse(term)
+        return conversion == nil ? WorldClock.parse(term) : []
     }
 
     private func clockRow(id: String, date: Date, zone: TimeZone, label: String) -> Row {
@@ -489,7 +529,18 @@ struct LauncherView: View {
     private var rows: [Row] {
         switch mode {
         case .search:
-            if isSpotifyCommand { return [] }
+            if isSpotifyCommand || showsToday { return [] }
+            if let conversion {
+                guard let currencyRates else { return [] }
+                let time = currencyRates.fetched.formatted(date: .omitted, time: .shortened)
+                let label = ratesUnavailable ? "Cached rate" : "Coinbase"
+                return conversion.results(using: currencyRates).map { currency, value in
+                    Row(id: currency.rawValue, title: "\(value) \(currency.rawValue)",
+                        subtitle: "\(label) · \(time) · Return to copy", icon: "banknote", flag: currency.flag) {
+                        copy(value)
+                    }
+                }
+            }
             if let calculation {
                 guard case let .answer(answer) = calculation else { return [] }
                 return [Row(id: "calculator", title: answer, subtitle: "Return to copy",
@@ -573,7 +624,7 @@ struct LauncherView: View {
         mode == .search && directory == nil && term.isEmpty && droppedHits.isEmpty && status.isEmpty
     }
 
-    private var sizesToContent: Bool { spotifyPreview || utility != nil || (showsSpeedTest && !speedDetails) }
+    private var sizesToContent: Bool { showsToday || spotifyPreview || utility != nil || (showsSpeedTest && !speedDetails) }
 
     private static let resultHeight: CGFloat = 48
     private static let resultSpacing: CGFloat = 4
@@ -610,7 +661,10 @@ struct LauncherView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if spotifyPreview {
+            if showsToday {
+                Divider()
+                if launcher.panelVisible { TodayView(permissionPending: $permissionPending) }
+            } else if spotifyPreview {
                 Divider()
                 nowPlaying
             } else if !compact {
@@ -657,6 +711,9 @@ struct LauncherView: View {
                                       lineWidth: launcher.fileDropTargeted ? 2 : 1)
                 }
         }
+        .task(id: launcher.panelVisible && conversion != nil) {
+            if launcher.panelVisible && conversion != nil { await refreshRates() }
+        }
         .task(id: taskKey) { await refresh() }
         .task(id: [mode.rawValue, term, String(spotify.connected)]) {
             if mode == .spotify { await spotify.search(term) }
@@ -669,14 +726,14 @@ struct LauncherView: View {
         .onChange(of: launcher.panelVisible) { _, visible in
             if !visible {
                 miniCamera.stop()
-                if mode == .spotify || isSpotifyCommand { resetSearch() }
+                if resetOnDismiss { resetSearch() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            guard launcher.panelVisible, mode == .spotify || isSpotifyCommand, !editingSpotify else { return }
+            guard launcher.panelVisible, resetOnDismiss, !editingSpotify else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard !NSApp.isActive, launcher.panelVisible, mode == .spotify || isSpotifyCommand,
-                      !editingSpotify, launcher.panel.attachedSheet == nil else { return }
+                guard !NSApp.isActive, launcher.panelVisible, resetOnDismiss,
+                      !editingSpotify, !permissionPending, launcher.panel.attachedSheet == nil else { return }
                 launcher.hide()
             }
         }
@@ -749,7 +806,7 @@ struct LauncherView: View {
                 Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
-            if mode == .search && directory == nil && !isSpotifyCommand && utility == nil && processFilter == nil && !showsSpeedTest && !showsClock && clockInputs.isEmpty {
+            if mode == .search && directory == nil && !isSpotifyCommand && !showsToday && utility == nil && processFilter == nil && !showsSpeedTest && !showsClock && clockInputs.isEmpty {
                 Picker("File type", selection: $scope) {
                     ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
@@ -953,7 +1010,9 @@ struct LauncherView: View {
     }
 
     @ViewBuilder private func resultIcon(_ row: Row, selected: Bool) -> some View {
-        if let artworkURL = row.artworkURL {
+        if let flag = row.flag {
+            Text(flag).font(.system(size: 26)).accessibilityHidden(true)
+        } else if let artworkURL = row.artworkURL {
             AsyncImage(url: artworkURL) { phase in
                 if let artwork = phase.image {
                     artwork.resizable().scaledToFit()
@@ -985,6 +1044,9 @@ struct LauncherView: View {
     private var emptyMessage: String {
         switch mode {
         case .search:
+            if conversion != nil {
+                return ratesUnavailable ? "Exchange rates unavailable. Retrying…" : "Getting exchange rates…"
+            }
             if case let .error(message)? = calculation { return message }
             if calculation == .incomplete { return "Enter a complete expression" }
             if processFilter != nil {
@@ -1108,7 +1170,7 @@ struct LauncherView: View {
     }
 
     private func refresh() async {
-        guard mode == .search, !isSpotifyCommand, utility == nil, calculation == nil, processFilter == nil, !showsSpeedTest, !showsClock, clockInputs.isEmpty, directory != nil || !term.isEmpty else { searching = false; return }
+        guard mode == .search, !isSpotifyCommand, !showsToday, utility == nil, conversion == nil, calculation == nil, processFilter == nil, !showsSpeedTest, !showsClock, clockInputs.isEmpty, directory != nil || !term.isEmpty else { searching = false; return }
         let text = term
         let currentScope = directory == nil ? scope : .all
         let currentDirectory = directory
@@ -1289,7 +1351,7 @@ struct LauncherView: View {
         case 53:
             if actions { actions = false }
             else if mode == .spotify { switchMode(.search) }
-            else if isSpotifyCommand { resetSearch() }
+            else if isSpotifyCommand || showsToday { resetSearch() }
             else if showsSpeedTest && speed.progress != nil { speed.cancel() }
             else if directory != nil || processFilter != nil || showsSpeedTest || utility != nil || !droppedHits.isEmpty { resetSearch() }
             else { launcher.hide() }

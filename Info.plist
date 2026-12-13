@@ -8,6 +8,7 @@
 <key>CFBundleVersion</key><string>3</string>
 <key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Waypoint reads today’s events when you type today. It does not edit your calendars.</string>
 <key>NSCameraUsageDescription</key><string>Waypoint uses the camera when you start Mini Camera to show a live preview.</string>
 <key>NSAppleEventsUsageDescription</key><string>Waypoint reads what’s playing and controls Spotify when you use the player or select a track.</string>
 <key>CFBundleURLTypes</key>
